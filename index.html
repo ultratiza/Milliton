@@ -1,0 +1,611 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Milliton</title>
+  <link rel="stylesheet" href="styles.css?v=20261226f" />
+</head>
+<body>
+  <div id="app">
+    <!-- FULLSCREEN INFINITE CANVAS -->
+    <main id="canvas-stage" class="canvas-stage">
+      <canvas id="main-canvas"></canvas>
+
+      <!-- DROP OVERLAY -->
+      <div id="drop-overlay" class="drop-overlay hidden">
+        <div class="drop-box" data-i18n="drop_hint">Suelta un archivo .mlt o una imagen</div>
+      </div>
+    </main>
+
+    <!-- SLIM TOP MENU BAR -->
+    <header class="menubar" id="menubar">
+      <div class="menu-items">
+        <div class="menu-dropdown">
+          <button class="menu-trigger" data-i18n="menu_file">Archivo</button>
+          <div class="menu-popup">
+            <button id="btn-new"><em data-i18n="act_new">Nuevo</em><span>Ctrl+N</span></button>
+            <button id="btn-open"><em data-i18n="act_open">Abrir .mlt</em><span>Ctrl+O</span></button>
+            <button id="btn-save"><em data-i18n="act_save">Guardar .mlt</em><span>Ctrl+S</span></button>
+            <button id="btn-save-as"><em data-i18n="act_save_as">Guardar como...</em><span>Ctrl+Shift+S</span></button>
+            <div class="menu-divider"></div>
+            <button id="btn-import-img"><em data-i18n="act_import_img">Importar imagen como capa</em><span>Ctrl+Shift+I</span></button>
+            <button id="btn-export-png"><em data-i18n="act_export_png">Exportar PNG...</em><span>Ctrl+E</span></button>
+          </div>
+        </div>
+
+        <div class="menu-dropdown">
+          <button class="menu-trigger" data-i18n="menu_edit">Edición</button>
+          <div class="menu-popup">
+            <button id="btn-undo"><em data-i18n="act_undo">Deshacer</em><span>Ctrl+Z</span></button>
+            <button id="btn-redo"><em data-i18n="act_redo">Rehacer</em><span>Ctrl+Y</span></button>
+            <div class="menu-divider"></div>
+            <button id="btn-cut"><em data-i18n="act_cut">Cortar</em><span>Ctrl+X</span></button>
+            <button id="btn-copy"><em data-i18n="act_copy">Copiar</em><span>Ctrl+C</span></button>
+            <button id="btn-paste"><em data-i18n="act_paste">Pegar</em><span>Ctrl+V</span></button>
+            <button id="btn-dup"><em data-i18n="act_dup">Duplicar</em><span>Ctrl+D</span></button>
+            <button id="btn-del"><em data-i18n="act_del">Eliminar</em><span>Supr</span></button>
+          </div>
+        </div>
+
+        <div class="menu-dropdown">
+          <button class="menu-trigger" data-i18n="menu_view">Vista</button>
+          <div class="menu-popup">
+            <button id="btn-reset-view"><em data-i18n="act_reset_view">Restablecer vista (100%)</em><span>Ctrl+0</span></button>
+            <button id="btn-grid"><em id="lbl-grid" data-i18n="grid_off">Grilla: Desactivada</em><span>G</span></button>
+            <div class="menu-divider"></div>
+            <button id="btn-toggle-hud"><em data-i18n="act_toggle_hud">Ocultar / Mostrar interfaz</em><span>Tab</span></button>
+          </div>
+        </div>
+
+        <div class="menu-dropdown">
+          <button class="menu-trigger" data-i18n="menu_windows">Ventanas</button>
+          <div class="menu-popup">
+            <button data-toggle-panel="panel-tools" data-i18n="panel_tools">Herramientas</button>
+            <button data-toggle-panel="panel-brush" data-i18n="panel_brush">Pincel y Color</button>
+            <button data-toggle-panel="panel-shapes" data-i18n="panel_shapes">Formas</button>
+            <button data-toggle-panel="panel-battlegrid" data-i18n="panel_battlegrid">Grilla de batalla</button>
+            <button data-toggle-panel="panel-layers" data-i18n="panel_layers">Capas</button>
+            <div class="menu-divider"></div>
+            <button id="btn-reset-layout" data-i18n="act_reset_layout">Restablecer diseño</button>
+          </div>
+        </div>
+
+        <button id="btn-options" class="menu-trigger" data-i18n="menu_options">Options</button>
+        <button id="btn-about" class="menu-trigger" data-i18n="menu_about">About</button>
+      </div>
+
+      <div class="menubar-right">
+        <span id="status-coords" class="mb-stat">0, 0</span>
+        <span id="status-zoom" class="mb-stat">100%</span>
+        <div class="rot-ctrl" title="Rotar lienzo (Alt+Arrastrar o Alt+Rueda)">
+          <button id="btn-canvas-rot-l" class="mb-icon-btn" data-i18n-title="tip_rot_left" title="Rotar lienzo -15°">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+          </button>
+          <button id="btn-canvas-rot-reset" class="mb-rot-val" data-i18n-title="tip_rot_reset" title="Restablecer rotación (0°)">0°</button>
+          <button id="btn-canvas-rot-r" class="mb-icon-btn" data-i18n-title="tip_rot_right" title="Rotar lienzo +15°">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+          </button>
+        </div>
+        <span id="doc-name" class="mb-doc">Untitled.mlt</span>
+      </div>
+    </header>
+
+    <!-- FLOATING PANEL: TOOLS (PHOTOSHOP-STYLE GROUPED FLYOUTS + CUSTOMIZABLE) -->
+    <section id="panel-tools" class="float-panel" data-panel="panel-tools" style="left: 12px; top: 40px; width: 46px; height: 365px;">
+      <div class="fp-header" data-drag-handle>
+        <span class="fp-title" data-i18n="panel_tools_short">Herr.</span>
+        <div class="fp-controls">
+          <button class="fp-btn" data-collapse title="Contraer">
+            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 5h6" stroke="currentColor" stroke-width="1.3"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="fp-body tools-body" id="tools-container"></div>
+      <div class="fp-resize" data-resize-handle></div>
+    </section>
+
+    <!-- PHOTOSHOP-STYLE TOOL FLYOUT POPUP -->
+    <div id="tool-flyout" class="tool-flyout hidden"></div>
+
+    <!-- FLOATING PANEL: BRUSH & COLOR (CLOSED BY DEFAULT ON FIRST OPEN) -->
+    <section id="panel-brush" class="float-panel hidden" data-panel="panel-brush" style="right: 12px; top: 40px; width: 230px; height: 280px;">
+      <div class="fp-header" data-drag-handle>
+        <span class="fp-title" data-i18n="panel_brush">Pincel y Color</span>
+        <div class="fp-controls">
+          <button class="fp-btn" data-collapse title="Contraer">
+            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 5h6" stroke="currentColor" stroke-width="1.3"/></svg>
+          </button>
+          <button class="fp-btn" data-close title="Ocultar">
+            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.3"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="fp-body">
+        <div class="color-row">
+          <input id="color-input" type="color" value="#1e293b" class="main-color-input" />
+          <div class="recent-wrap">
+            <span class="mini-label" data-i18n="lbl_recent_colors">Recientes</span>
+            <div id="recent-swatches" class="swatches recent-swatches"></div>
+          </div>
+        </div>
+        <div class="palette-wrap">
+          <div class="palette-header">
+            <span class="mini-label" data-i18n="lbl_palette">Paleta</span>
+            <div class="palette-actions">
+              <button id="btn-palette-add" class="fp-btn-text" data-i18n-title="tip_palette_add" title="Agregar color actual">+</button>
+              <button id="btn-palette-del" class="fp-btn-text" data-i18n-title="tip_palette_del" title="Quitar color (o click derecho en un color)">-</button>
+            </div>
+          </div>
+          <div id="palette-swatches" class="swatches palette-swatches"></div>
+        </div>
+        <div class="slider-row">
+          <div class="slider-label"><span data-i18n="lbl_size">Tamaño</span><span id="val-size">8 px</span></div>
+          <input id="slider-size" type="range" min="1" max="150" value="8" />
+        </div>
+        <div class="slider-row">
+          <div class="slider-label"><span data-i18n="lbl_opacity">Opacidad</span><span id="val-opacity">100%</span></div>
+          <input id="slider-opacity" type="range" min="5" max="100" value="100" />
+        </div>
+        <div class="inline-row">
+          <label class="chk"><input id="chk-pressure" type="checkbox" checked /> <span data-i18n="lbl_pressure">Presión</span></label>
+          <label class="chk"><input id="chk-smooth" type="checkbox" checked /> <span data-i18n="lbl_smooth">Suavizado</span></label>
+          <label class="bg-mini"><span data-i18n="lbl_bg">Fondo</span> <input id="bg-color-input" type="color" value="#ffffff" /></label>
+        </div>
+      </div>
+      <div class="fp-resize" data-resize-handle></div>
+    </section>
+
+    <!-- FLOATING PANEL: SHAPES (CLOSED BY DEFAULT, AUTO-OPENS WHEN NEEDED) -->
+    <section id="panel-shapes" class="float-panel hidden" data-panel="panel-shapes" style="right: 12px; top: 40px; width: 230px; height: 265px;">
+      <div class="fp-header" data-drag-handle>
+        <span class="fp-title" data-i18n="panel_shapes">Formas</span>
+        <div class="fp-controls">
+          <button id="btn-open-shape-editor" class="fp-btn-text" data-i18n="btn_new_shape">+ Nueva</button>
+          <button class="fp-btn" data-collapse title="Contraer">
+            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 5h6" stroke="currentColor" stroke-width="1.3"/></svg>
+          </button>
+          <button class="fp-btn" data-close title="Ocultar">
+            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.3"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="fp-body shapes-body">
+        <div class="tabs" id="shape-tabs">
+          <button class="tab-btn active" data-cat="paint" data-i18n="tab_basic">Básicas</button>
+          <button class="tab-btn hidden" data-cat="dnd" id="tab-dnd" data-i18n="tab_dnd">D&amp;D</button>
+          <button class="tab-btn" data-cat="custom" data-i18n="tab_custom">Propias</button>
+        </div>
+        <div id="shapes-grid" class="shapes-grid"></div>
+        <div class="shapes-footer">
+          <div class="inline-row" style="margin-bottom:4px;">
+            <button id="btn-shape-fill" class="flat-btn sm" data-i18n="fill_off">Relleno: Off</button>
+            <button id="mob-shape-ratio" class="flat-btn sm mob-only" data-i18n="lbl_ratio">Proporción</button>
+            <div class="shape-rot-wrap">
+              <span class="mini-label" data-i18n="lbl_angle">Ángulo</span>
+              <button id="btn-shape-rot-l" class="fp-btn" title="-15°">
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>
+              </button>
+              <input id="shape-angle" type="number" min="-360" max="360" step="15" value="0" class="num-input xs" />
+              <button id="btn-shape-rot-r" class="fp-btn" title="+15°">
+                <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>
+              </button>
+            </div>
+          </div>
+          <span class="hint-text" data-i18n="hint_ctrl_ratio">Mantén Ctrl para bloquear proporción</span>
+        </div>
+      </div>
+      <div class="fp-resize" data-resize-handle></div>
+    </section>
+
+    <!-- FLOATING PANEL: BATTLE GRID -->
+    <section id="panel-battlegrid" class="float-panel hidden" data-panel="panel-battlegrid" style="left: 68px; top: 40px; width: 225px; height: 155px;">
+      <div class="fp-header" data-drag-handle>
+        <span class="fp-title" data-i18n="panel_battlegrid">Grilla de batalla</span>
+        <div class="fp-controls">
+          <button class="fp-btn" data-collapse title="Contraer">
+            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 5h6" stroke="currentColor" stroke-width="1.3"/></svg>
+          </button>
+          <button class="fp-btn" data-close title="Ocultar">
+            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.3"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="fp-body">
+        <div class="tabs" id="bg-type-tabs">
+          <button class="tab-btn active" data-bg-type="square" data-i18n="bg_square">Cuadrada</button>
+          <button class="tab-btn" data-bg-type="hex" data-i18n="bg_hex">Hexagonal</button>
+        </div>
+        <div class="inline-row">
+          <span data-i18n="bg_cell_size">Celda</span>
+          <div style="display:flex;gap:4px;align-items:center;">
+            <input id="bg-cell-size" type="number" min="0.5" max="2000" step="0.1" value="60" class="num-input" />
+            <select id="bg-cell-unit" class="sel-input">
+              <option value="px">px</option>
+              <option value="cm">cm</option>
+            </select>
+          </div>
+        </div>
+        <span class="hint-text" data-i18n="bg_drag_hint">Arrastra desde una esquina en el lienzo.</span>
+      </div>
+      <div class="fp-resize" data-resize-handle></div>
+    </section>
+
+    <!-- FLOATING PANEL: LAYERS (EXPANDED BY DEFAULT ON FIRST OPEN) -->
+    <section id="panel-layers" class="float-panel" data-panel="panel-layers" style="right: 12px; top: 40px; width: 230px; height: 260px;">
+      <div class="fp-header" data-drag-handle>
+        <span class="fp-title" data-i18n="panel_layers">Capas</span>
+        <div class="fp-controls">
+          <button id="btn-add-group-layer" class="fp-btn-text">+ Grp</button>
+          <button id="btn-add-vector-layer" class="fp-btn-text">+ Vec</button>
+          <button id="btn-add-img-layer" class="fp-btn-text">+ Img</button>
+          <button class="fp-btn" data-collapse title="Contraer">
+            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 5h6" stroke="currentColor" stroke-width="1.3"/></svg>
+          </button>
+          <button class="fp-btn" data-close title="Ocultar">
+            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.3"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="fp-body layers-body">
+        <div id="layers-list" class="layers-list"></div>
+        <div class="layers-footer">
+          <button id="btn-group-selected" class="flat-btn sm" data-i18n="btn_group">Agrupar</button>
+          <button id="btn-ungroup-selected" class="flat-btn sm" data-i18n="btn_ungroup">Sacar</button>
+          <button id="btn-select-layers-canvas" class="flat-btn sm" data-i18n="btn_sel_canvas">Sel. lienzo</button>
+        </div>
+      </div>
+      <div class="fp-resize" data-resize-handle></div>
+    </section>
+
+    <!-- FLOATING SELECTION BAR (DRAGGABLE) -->
+    <section id="selection-bar" class="float-panel sel-panel hidden" data-panel="selection-bar" style="left: 50%; top: 40px; transform: translateX(-50%); width: auto; height: auto;">
+      <div class="fp-header compact" data-drag-handle>
+        <span id="selection-info" class="fp-title" data-i18n="panel_selection">Selección</span>
+      </div>
+      <div class="fp-body sel-body">
+        <button id="mob-sel-ratio" class="flat-btn mob-only" data-i18n="lbl_ratio">Proporción</button>
+        <button id="sel-distort" class="flat-btn" data-i18n="sel_distort" title="Deformar esquinas libremente (Shift+Esquina)">Deformar</button>
+        <button id="sel-copy" class="flat-btn" data-i18n="sel_copy">Copiar</button>
+        <button id="sel-dup" class="flat-btn" data-i18n="sel_dup">Duplicar</button>
+        <button id="sel-flip-h" class="flat-btn" data-i18n="sel_flip_h">Voltear H</button>
+        <button id="sel-flip-v" class="flat-btn" data-i18n="sel_flip_v">Voltear V</button>
+        <button id="sel-to-shape" class="flat-btn" data-i18n="sel_save_shape">Guardar forma</button>
+        <button id="sel-delete" class="flat-btn danger" data-i18n="sel_delete">Eliminar</button>
+      </div>
+    </section>
+
+    <!-- SUBTLE STATUS TOAST -->
+    <div id="status-msg" class="status-toast"></div>
+
+    <!-- MOBILE ALWAYS-VISIBLE TOP CORNER UNDO / REDO -->
+    <button id="mob-undo" class="mob-corner-btn mob-undo" data-i18n-title="act_undo" title="Deshacer">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+    </button>
+    <button id="mob-redo" class="mob-corner-btn mob-redo" data-i18n-title="act_redo" title="Rehacer">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13"/></svg>
+    </button>
+
+    <!-- MOBILE ADAPTIVE DOCK BAR (BOTTOM IN PORTRAIT, SIDE IN LANDSCAPE) -->
+    <nav id="mobile-dock" class="mobile-dock" aria-label="Mobile Panels">
+      <button class="mob-dock-btn" data-mob-panel="panel-tools" data-i18n="panel_tools_short">Herr.</button>
+      <button class="mob-dock-btn" data-mob-panel="panel-brush" data-i18n="lbl_color_short">Color</button>
+      <button class="mob-dock-btn" data-mob-panel="panel-shapes" data-i18n="panel_shapes">Formas</button>
+      <button class="mob-dock-btn" data-mob-panel="panel-battlegrid" data-i18n="lbl_grid_short">Grilla</button>
+      <button class="mob-dock-btn" data-mob-panel="panel-layers" data-i18n="panel_layers">Capas</button>
+    </nav>
+
+    <!-- WINDOWLESS BOTTOM QUICK SLIDERS (SIZE & OPACITY) -->
+    <div id="quick-sliders" class="quick-sliders">
+      <button id="qs-color-btn" class="qs-color-dot" data-i18n-title="panel_brush" title="Abrir Pincel y Color"></button>
+      <label class="qs-item">
+        <span data-i18n="lbl_size">Tamaño</span>
+        <input id="qs-size" type="range" min="1" max="150" value="8" />
+        <span id="qs-size-val" class="qs-val">8</span>
+      </label>
+      <label class="qs-item">
+        <span data-i18n="lbl_opacity">Opacidad</span>
+        <input id="qs-opacity" type="range" min="5" max="100" value="100" />
+        <span id="qs-opacity-val" class="qs-val">100%</span>
+      </label>
+      <button id="qs-sym-mode" class="flat-btn sm hidden" title="Cambiar eje de simetría">Sim: Vertical</button>
+      <button id="qs-hide" class="fp-btn" data-i18n-title="tip_hide_sliders" title="Ocultar sliders">
+        <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 5h6" stroke="currentColor" stroke-width="1.3"/></svg>
+      </button>
+    </div>
+    <button id="btn-show-sliders" class="sliders-restore-pill hidden" data-i18n="lbl_sliders">Sliders</button>
+
+    <!-- BOTTOM SHORTCUTS BUTTON -->
+    <button id="btn-shortcuts" class="shortcuts-pill" data-i18n="btn_shortcuts" title="Ver todos los atajos de teclado (F1)">Atajos</button>
+  </div>
+
+  <!-- HIDDEN FILE INPUTS -->
+  <input id="file-open-mlt" type="file" accept=".mlt" class="hidden" />
+  <input id="file-open-sidecar" type="file" accept=".json,.milliton.json" class="hidden" />
+  <input id="file-import-img" type="file" accept="image/*" multiple class="hidden" />
+  <input id="se-import-file" type="file" accept=".json" class="hidden" />
+
+  <!-- MODAL: OPTIONS -->
+  <div id="options-modal" class="modal hidden">
+    <div class="modal-card sm">
+      <div class="modal-header">
+        <span data-i18n="opt_title">Opciones</span>
+        <button id="btn-close-options" class="fp-btn" title="Cerrar">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.3"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="opt-section">
+          <div class="opt-heading" data-i18n="opt_lang_section">Idioma</div>
+          <div class="inline-row">
+            <span data-i18n="opt_lang_label">Idioma de la interfaz</span>
+            <select id="opt-lang" style="background:var(--bg-input);color:var(--text);border:1px solid var(--border);padding:4px 8px;">
+              <option value="es">Español</option>
+              <option value="en">English</option>
+              <option value="pt">Português</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="opt-section">
+          <div class="opt-heading" data-i18n="opt_shapes_section">Formas</div>
+          <label class="opt-row">
+            <input id="opt-show-dnd" type="checkbox" />
+            <div>
+              <b data-i18n="opt_show_dnd">Mostrar sección D&amp;D en Formas</b>
+              <span data-i18n="opt_show_dnd_desc">Agrega la pestaña con marcadores tácticos y de mapa para Dungeons &amp; Dragons.</span>
+            </div>
+          </label>
+        </div>
+
+        <div class="opt-section">
+          <div class="opt-heading" data-i18n="opt_mlt_section">Guardado de archivos .mlt e imágenes</div>
+          <label class="opt-row">
+            <input id="opt-save-images" type="checkbox" checked />
+            <div>
+              <b data-i18n="opt_save_images">Guardar capas de imágenes importadas</b>
+              <span data-i18n="opt_save_images_desc">Si se desactiva, solo se guardan las capas vectoriales en formato .mlt estándar.</span>
+            </div>
+          </label>
+
+          <div id="opt-mode-group" class="radio-list">
+            <label class="opt-row">
+              <input type="radio" name="mlt-save-mode" value="embedded" checked />
+              <div>
+                <b data-i18n="opt_mode_embedded">Embebido en el mismo .mlt</b>
+                <span data-i18n="opt_mode_embedded_desc">Un solo archivo compatible con Milton (trazos) y Milliton (trazos + imágenes).</span>
+              </div>
+            </label>
+            <label class="opt-row">
+              <input type="radio" name="mlt-save-mode" value="sidecar" />
+              <div>
+                <b data-i18n="opt_mode_sidecar">.mlt puro + archivo adjunto (.mlt.milliton.json)</b>
+                <span data-i18n="opt_mode_sidecar_desc">Archivo .mlt sin bytes extra y un JSON aparte para las imágenes.</span>
+              </div>
+            </label>
+          </div>
+
+          <div style="margin-top: 6px;">
+            <button id="btn-load-sidecar" class="flat-btn" data-i18n="btn_load_sidecar">Cargar archivo adjunto (.mlt.milliton.json)</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-apply-options" class="flat-btn primary" data-i18n="btn_save_opt">Guardar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: EXPORT PNG (WITH A4 PREVIEW, BATTLE GRID & INK SAVER) -->
+  <div id="export-png-modal" class="modal hidden">
+    <div class="modal-card xl">
+      <div class="modal-header">
+        <span data-i18n="png_title">Exportar PNG</span>
+        <button id="btn-close-export-png" class="fp-btn" title="Cerrar">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.3"/></svg>
+        </button>
+      </div>
+      <div class="modal-body exp-layout">
+        <div class="exp-left">
+          <div class="opt-section">
+            <div class="opt-heading" data-i18n="png_quick_scale">Formato y escala</div>
+            <div class="inline-row">
+              <button class="flat-btn sm" data-png-preset="1x" data-i18n="png_scale_view">1x (Vista)</button>
+              <button class="flat-btn sm" data-png-preset="2x">2x</button>
+              <button class="flat-btn sm" data-png-preset="a4v" data-i18n="png_a4_v">A4 Vertical</button>
+              <button class="flat-btn sm" data-png-preset="a4h" data-i18n="png_a4_h">A4 Horizontal</button>
+            </div>
+            <div class="inline-row" style="margin-top:4px;">
+              <label class="chk"><span data-i18n="png_width">Ancho</span> <input id="png-width" type="number" min="64" max="16384" value="2480" class="num-input" /></label>
+              <label class="chk"><span data-i18n="png_height">Alto</span> <input id="png-height" type="number" min="64" max="16384" value="3508" class="num-input" /></label>
+            </div>
+          </div>
+
+          <div class="opt-section">
+            <div class="opt-heading" data-i18n="exp_grid_section">Grilla de batalla en exportación</div>
+            <div class="inline-row">
+              <span data-i18n="exp_grid_type">Tipo</span>
+              <select id="exp-grid-type" class="sel-input">
+                <option value="none" data-i18n="exp_grid_none">Sin grilla</option>
+                <option value="square" data-i18n="bg_square">Cuadrada</option>
+                <option value="hex" data-i18n="bg_hex">Hexagonal</option>
+              </select>
+            </div>
+            <div id="exp-grid-opts" class="exp-grid-opts">
+              <div class="inline-row">
+                <span data-i18n="bg_cell_size">Celda</span>
+                <div style="display:flex;gap:4px;align-items:center;">
+                  <input id="exp-grid-size" type="number" min="0.3" max="4000" step="0.1" value="2.54" class="num-input" />
+                  <select id="exp-grid-unit" class="sel-input">
+                    <option value="cm" selected>cm (A4)</option>
+                    <option value="px">px</option>
+                  </select>
+                </div>
+              </div>
+              <div class="inline-row">
+                <label class="chk"><span data-i18n="exp_grid_color">Color</span> <input id="exp-grid-color" type="color" value="#1e293b" /></label>
+                <label class="chk"><span data-i18n="exp_grid_width">Grosor</span> <input id="exp-grid-width" type="number" min="0.5" max="20" step="0.5" value="2" class="num-input sm" /></label>
+                <label class="chk"><span data-i18n="lbl_opacity">Opacidad</span> <input id="exp-grid-opacity" type="number" min="5" max="100" value="55" class="num-input sm" />%</label>
+              </div>
+            </div>
+          </div>
+
+          <div class="opt-section">
+            <div class="opt-heading" data-i18n="exp_print_section">Opciones de impresión</div>
+            <label class="opt-row">
+              <input id="png-ink-saver" type="checkbox" />
+              <div>
+                <b data-i18n="png_ink_saver">Ahorro de tinta (solo contornos)</b>
+                <span data-i18n="png_ink_saver_desc">Convierte el mapa en blanco y negro dejando únicamente los bordes/contornos para imprimir con mínima tinta.</span>
+              </div>
+            </label>
+            <label class="opt-row">
+              <input id="png-transparent" type="checkbox" />
+              <div>
+                <b data-i18n="png_transparent">Fondo transparente</b>
+                <span data-i18n="png_transparent_desc">Exporta únicamente las capas visibles sin el color de fondo del lienzo.</span>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <div class="exp-right">
+          <div class="opt-heading" data-i18n="png_a4_preview">Vista previa en hoja A4</div>
+          <div class="a4-stage">
+            <canvas id="a4-preview-canvas" width="240" height="340"></canvas>
+          </div>
+          <div id="a4-preview-meta" class="hint-text" style="text-align:center;">A4 (21.0 x 29.7 cm)</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-confirm-export-png" class="flat-btn primary" data-i18n="png_export_btn">Exportar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: ABOUT / CREDITS -->
+  <div id="about-modal" class="modal hidden">
+    <div class="modal-card sm">
+      <div class="modal-header">
+        <span data-i18n="about_title">About Milliton</span>
+        <button id="btn-close-about" class="fp-btn" title="Close">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.3"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div class="opt-section">
+          <div class="opt-heading">Milliton</div>
+          <div style="font-size:12px;line-height:1.5;color:var(--text);">
+            <p style="margin:0 0 6px;" data-i18n="about_desc">Open-source infinite canvas painting app compatible with Milton (.mlt) files, extended with selection, transform/distort, shapes, battle grids, image layers, and layer groups.</p>
+            <p style="margin:0;color:var(--text-dim);"><b style="color:var(--text);" data-i18n="about_author_lbl">Author:</b> UltraTiza</p>
+            <p style="margin:4px 0 0;color:var(--text-dim);"><b style="color:var(--text);" data-i18n="about_repo_lbl">Repository:</b> <a href="https://github.com/ultratiza/Milliton" target="_blank" rel="noopener" style="color:var(--accent);">github.com/ultratiza/Milliton</a></p>
+          </div>
+        </div>
+        <div class="opt-section">
+          <div class="opt-heading" data-i18n="about_credits_heading">Credits &amp; License</div>
+          <div style="font-size:11.5px;line-height:1.5;color:var(--text-dim);">
+            <p style="margin:0 0 6px;" data-i18n="about_milton_credit">Inspired by and compatible with the .mlt binary format of Milton by Sergio Gonzalez (serge-rgb).</p>
+            <p style="margin:0 0 6px;"><a href="https://github.com/serge-rgb/milton" target="_blank" rel="noopener" style="color:var(--accent);">github.com/serge-rgb/milton</a></p>
+            <p style="margin:0;" data-i18n="about_license">Licensed under the GNU General Public License v3.0 (GPL-3.0).</p>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-ok-about" class="flat-btn primary">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: CUSTOMIZE TOOLBAR -->
+  <div id="toolbar-customize-modal" class="modal hidden">
+    <div class="modal-card sm">
+      <div class="modal-header">
+        <span data-i18n="tb_custom_title">Personalizar herramientas</span>
+        <button id="btn-close-tb-custom" class="fp-btn" title="Cerrar">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.3"/></svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <div id="tb-custom-list" class="tb-custom-list"></div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-tb-custom-reset" class="flat-btn" data-i18n="act_reset_layout">Restablecer</button>
+        <button id="btn-tb-custom-done" class="flat-btn primary" data-i18n="btn_save_opt">Guardar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: SHORTCUTS -->
+  <div id="shortcuts-modal" class="modal hidden">
+    <div class="modal-card lg">
+      <div class="modal-header">
+        <span data-i18n="sc_title">Atajos de teclado</span>
+        <button id="btn-close-shortcuts" class="fp-btn" title="Cerrar">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.3"/></svg>
+        </button>
+      </div>
+      <div class="modal-body sc-grid" id="shortcuts-content"></div>
+    </div>
+  </div>
+
+  <!-- MODAL: CUSTOM SHAPE CREATOR -->
+  <div id="shape-editor-modal" class="modal hidden">
+    <div class="modal-card lg">
+      <div class="modal-header">
+        <span data-i18n="se_title">Creador de Formas</span>
+        <button id="btn-close-shape-editor" class="fp-btn" title="Cerrar">
+          <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.3"/></svg>
+        </button>
+      </div>
+      <div class="modal-body se-layout">
+        <div class="se-left">
+          <div class="se-toolbar">
+            <button class="flat-btn active" data-se-mode="line" data-i18n="se_polyline">Polilínea</button>
+            <button class="flat-btn" data-se-mode="freehand" data-i18n="se_freehand">Libre</button>
+            <button class="flat-btn" data-se-mode="rect" data-i18n="se_rect">Rectángulo</button>
+            <button class="flat-btn" data-se-mode="circle" data-i18n="se_circle">Círculo</button>
+            <span class="vsep"></span>
+            <button id="se-btn-undo" class="flat-btn" data-i18n="se_undo">Deshacer</button>
+            <button id="se-btn-clear" class="flat-btn danger" data-i18n="se_clear">Limpiar</button>
+          </div>
+          <canvas id="shape-editor-canvas" width="360" height="360"></canvas>
+          <div class="se-controls">
+            <label class="chk"><input id="shape-editor-snap" type="checkbox" checked /> <span data-i18n="se_grid">Grilla</span></label>
+            <select id="shape-editor-grid">
+              <option value="8">8x8</option>
+              <option value="12" selected>12x12</option>
+              <option value="16">16x16</option>
+              <option value="24">24x24</option>
+            </select>
+            <label class="chk"><input id="shape-editor-mirror-x" type="checkbox" /> <span data-i18n="se_mirror_x">Espejo X</span></label>
+            <label class="chk"><input id="shape-editor-mirror-y" type="checkbox" /> <span data-i18n="se_mirror_y">Espejo Y</span></label>
+          </div>
+        </div>
+        <div class="se-right">
+          <div class="se-form">
+            <label data-i18n="se_name">Nombre</label>
+            <input id="shape-editor-name" type="text" data-i18n-placeholder="se_name_ph" placeholder="Nombre de la forma" />
+            <label data-i18n="se_category">Categoría</label>
+            <select id="shape-editor-category">
+              <option value="custom" data-i18n="tab_custom">Propias</option>
+              <option value="paint" data-i18n="tab_basic">Básicas</option>
+              <option value="dnd">D&amp;D</option>
+            </select>
+            <button id="se-btn-save" class="flat-btn primary" data-i18n="se_save_btn">Guardar forma</button>
+          </div>
+          <div class="se-saved-header">
+            <span data-i18n="se_saved_list">Guardadas</span>
+            <div>
+              <button id="se-btn-export" class="flat-btn sm" data-i18n="se_export">Exportar</button>
+              <button id="se-btn-import" class="flat-btn sm" data-i18n="se_import">Importar</button>
+            </div>
+          </div>
+          <div id="shape-editor-list" class="se-saved-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="js/app.js?v=20261226f"></script>
+</body>
+</html>

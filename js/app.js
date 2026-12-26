@@ -1,0 +1,4325 @@
+// Milliton - Main Application Controller
+import {
+  parseMlt,
+  serializeMlt,
+  buildMillitonExtension,
+  MILTON_DEFAULT_SCALE,
+  StrokeFlag,
+  LayerFlags,
+} from './mlt-format.js';
+import {
+  CanvasRenderer,
+  canvasToScreen,
+  screenToCanvas,
+  getStrokeBounds,
+  getImageLayerBounds,
+} from './renderer.js';
+import {
+  getAllShapes,
+  findShapeById,
+  generateShapePaths,
+  generateFilledShapePaths,
+  strokesToCustomShape,
+  loadCustomShapes,
+  saveCustomShapes,
+  renderShapeSvg,
+} from './shapes.js';
+import { ShapeEditorModal } from './shape-editor.js';
+import { PanelManager } from './panels.js?v=20261226d';
+import { t, getShapeLabel } from './i18n.js?v=20261226f';
+import { ToolbarManager } from './toolbar.js?v=20261226f';
+import {
+  generateBattleGridPaths,
+  drawExportBattleGrid,
+  applyInkSaverFilter,
+} from './battlegrid.js';
+
+const SVG_ICONS = {
+  eyeOn: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>',
+  eyeOff: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.53 13.53 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>',
+  lockOn: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+  lockOff: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>',
+  up: '<svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 6.5L5 3.5L8 6.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
+  down: '<svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 3.5L5 6.5L8 3.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
+  close: '<svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.4"/></svg>',
+  folder: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
+  chevRight: '<svg width="10" height="10" viewBox="0 0 10 10"><path d="M3.5 2L6.5 5L3.5 8" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
+  chevDown: '<svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 3.5L5 6.5L8 3.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
+};
+
+const SETTINGS_KEY = 'milliton_settings_v1';
+const PALETTE_KEY = 'milliton_palette_v1';
+const IDB_NAME = 'milliton_storage_v1';
+const IDB_STORE = 'kv';
+
+const DEFAULT_PALETTE = [
+  '#111827', '#4b5563', '#9ca3af', '#ffffff',
+  '#ef4444', '#f97316', '#eab308', '#22c55e',
+  '#15803d', '#06b6d4', '#3b82f6', '#1e3a8a',
+  '#8b5cf6', '#ec4899', '#d6c39c', '#78350f',
+];
+
+const DEFAULT_RECENT = ['#1e293b', '#ef4444', '#22c55e', '#3b82f6', '#eab308', '#ffffff'];
+
+function openMillitonDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(IDB_STORE)) {
+        req.result.createObjectStore(IDB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbSaveLastCanvas(record) {
+  try {
+    const db = await openMillitonDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(record, 'last_canvas');
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch (err) {
+    console.warn('No se pudo guardar último lienzo en IndexedDB:', err);
+  }
+}
+
+async function idbLoadLastCanvas() {
+  try {
+    const db = await openMillitonDb();
+    const res = await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get('last_canvas');
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return res;
+  } catch {
+    return null;
+  }
+}
+
+async function idbClearLastCanvas() {
+  try {
+    const db = await openMillitonDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).delete('last_canvas');
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {}
+}
+const DEFAULT_SWATCHES = [
+  '#1e293b', '#ffffff', '#ef4444', '#f97316', '#eab308', '#22c55e',
+  '#06b6d4', '#3b82f6', '#8b5cf6', '#ec4899', '#78350f', '#64748b',
+];
+
+function hexToRgb01(hex) {
+  const n = parseInt(hex.replace('#', ''), 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
+function rgb01ToHex(rgb) {
+  const toHex = (v) => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, '0');
+  return `#${toHex(rgb[0])}${toHex(rgb[1])}${toHex(rgb[2])}`;
+}
+
+function pointInPolygon(px, py, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i][0], yi = poly[i][1];
+    const xj = poly[j][0], yj = poly[j][1];
+    const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function rectsIntersect(a, b) {
+  return !(a.maxX < b.minX || a.minX > b.maxX || a.maxY < b.minY || a.minY > b.maxY);
+}
+
+/**
+ * Liang-Barsky segment-to-rect clipping.
+ * Returns [t0, t1] within [0, 1] if segment (x0,y0)->(x1,y1) intersects rect, else null.
+ */
+function clipSegmentToRect(x0, y0, x1, y1, rect) {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  let t0 = 0;
+  let t1 = 1;
+  const checks = [
+    [-dx, x0 - rect.minX],
+    [dx, rect.maxX - x0],
+    [-dy, y0 - rect.minY],
+    [dy, rect.maxY - y0],
+  ];
+  for (const [p, q] of checks) {
+    if (Math.abs(p) < 1e-12) {
+      if (q < 0) return null;
+    } else {
+      const r = q / p;
+      if (p < 0) {
+        if (r > t1) return null;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return null;
+        if (r < t1) t1 = r;
+      }
+    }
+  }
+  return t0 <= t1 ? [t0, t1] : null;
+}
+
+/**
+ * Splits a vector stroke along a rectangular boundary (Paint-style crop).
+ * Returns { inside: Stroke[], outside: Stroke[], changed: boolean }
+ */
+function splitStrokeByRect(stroke, rect, nextIdFn) {
+  const pts = stroke.points;
+  const prs = stroke.pressures;
+  if (!pts || pts.length === 0) return { inside: [], outside: [], changed: false };
+
+  const ptIn = (x, y) => x >= rect.minX && x <= rect.maxX && y >= rect.minY && y <= rect.maxY;
+
+  if (pts.length === 1) {
+    if (ptIn(pts[0][0], pts[0][1])) return { inside: [stroke], outside: [], changed: false };
+    return { inside: [], outside: [stroke], changed: false };
+  }
+
+  // Fast reject if completely inside or outside
+  let allIn = true;
+  let anyIn = false;
+  for (let i = 0; i < pts.length; i++) {
+    if (ptIn(pts[i][0], pts[i][1])) anyIn = true;
+    else allIn = false;
+  }
+  if (allIn) return { inside: [stroke], outside: [], changed: false };
+  if (!anyIn && stroke._bounds && !rectsIntersect(stroke._bounds, rect)) {
+    return { inside: [], outside: [stroke], changed: false };
+  }
+
+  const insideRuns = [];
+  const outsideRuns = [];
+  let curIn = null;
+  let curOut = null;
+
+  const pushPt = (run, x, y, p) => {
+    if (run.pts.length > 0) {
+      const last = run.pts[run.pts.length - 1];
+      if (Math.abs(last[0] - x) < 1e-4 && Math.abs(last[1] - y) < 1e-4) return;
+    }
+    run.pts.push([x, y]);
+    run.prs.push(p);
+  };
+
+  const closeIn = () => {
+    if (curIn && curIn.pts.length >= 2) insideRuns.push(curIn);
+    curIn = null;
+  };
+  const closeOut = () => {
+    if (curOut && curOut.pts.length >= 2) outsideRuns.push(curOut);
+    curOut = null;
+  };
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [x0, y0] = pts[i];
+    const [x1, y1] = pts[i + 1];
+    const p0 = prs ? (prs[i] ?? 1.0) : 1.0;
+    const p1 = prs ? (prs[i + 1] ?? 1.0) : 1.0;
+
+    const hit = clipSegmentToRect(x0, y0, x1, y1, rect);
+    if (!hit) {
+      closeIn();
+      if (!curOut) curOut = { pts: [], prs: [] };
+      pushPt(curOut, x0, y0, p0);
+      pushPt(curOut, x1, y1, p1);
+      continue;
+    }
+
+    const [t0, t1] = hit;
+    const ix0 = x0 + (x1 - x0) * t0;
+    const iy0 = y0 + (y1 - y0) * t0;
+    const ip0 = p0 + (p1 - p0) * t0;
+    const ix1 = x0 + (x1 - x0) * t1;
+    const iy1 = y0 + (y1 - y0) * t1;
+    const ip1 = p0 + (p1 - p0) * t1;
+
+    // Outside prefix before entering rect
+    if (t0 > 1e-6) {
+      if (!curOut) curOut = { pts: [], prs: [] };
+      pushPt(curOut, x0, y0, p0);
+      pushPt(curOut, ix0, iy0, ip0);
+      closeOut();
+      closeIn();
+    }
+
+    // Inside portion
+    if (!curIn) curIn = { pts: [], prs: [] };
+    pushPt(curIn, ix0, iy0, ip0);
+    pushPt(curIn, ix1, iy1, ip1);
+
+    // Outside suffix after leaving rect
+    if (t1 < 1 - 1e-6) {
+      closeIn();
+      curOut = { pts: [], prs: [] };
+      pushPt(curOut, ix1, iy1, ip1);
+      pushPt(curOut, x1, y1, p1);
+    }
+  }
+  closeIn();
+  closeOut();
+
+  if (insideRuns.length === 0) return { inside: [], outside: [stroke], changed: false };
+  if (outsideRuns.length === 0) return { inside: [stroke], outside: [], changed: false };
+
+  const makeSub = (run) => {
+    const s = {
+      id: nextIdFn(),
+      brush: { ...stroke.brush, color: [...stroke.brush.color] },
+      flags: stroke.flags,
+      points: run.pts,
+      pressures: run.prs,
+      layerId: stroke.layerId,
+    };
+    s._bounds = getStrokeBounds(s);
+    return s;
+  };
+
+  return {
+    inside: insideRuns.map(makeSub),
+    outside: outsideRuns.map(makeSub),
+    changed: true,
+  };
+}
+
+class MillitonApp {
+  constructor() {
+    this.canvasEl = document.getElementById('main-canvas');
+    this.stageEl = document.getElementById('canvas-stage');
+    this.renderer = new CanvasRenderer(this.canvasEl);
+
+    this.settings = this.loadSettings();
+    this.docName = 'Untitled.mlt';
+    this.fileHandle = null;
+    this.nativeFilePath = null;
+    this.desktopToken = new URLSearchParams(window.location.search).get('token') || null;
+    this.nextLayerId = 2;
+    this.nextStrokeId = 1;
+
+    this.state = {
+      view: {
+        screenSize: [1280, 720],
+        scale: MILTON_DEFAULT_SCALE,
+        zoomCenter: [640, 360],
+        panCenter: [0, 0],
+        backgroundColor: [1, 1, 1],
+        workingLayerId: 1,
+        angle: 0,
+      },
+      layers: [],
+      activeLayerId: 1,
+      selectedLayerIds: new Set([1]),
+      tool: 'brush', // brush | eraser | select-rect | select-lasso | select-crop | shape | battlegrid | bucket | eyedropper | pan
+      shapeId: 'rect',
+      shapeCategory: 'paint',
+      shapeFilled: false,
+      shapeAngleDeg: 0,
+      mobLockShapeRatio: false,
+      mobLockSelRatio: false,
+      battleGridType: 'square',
+      battleGridCellSize: 60,
+      battleGridCellUnit: 'px',
+      ruler: { active: false, cx: 0, cy: 0, angle: 0 },
+      symmetry: { active: false, cx: 0, cy: 0, mode: 'vertical' },
+      quickSlidersHidden: false,
+      color: '#1e293b',
+      brushSize: 8,
+      eraserSize: 28,
+      opacity: 1.0,
+      usePressure: true,
+      useSmoothing: true,
+      palette: this.loadPalette(),
+      recentColors: [...DEFAULT_RECENT],
+      paletteDeleteMode: false,
+      gridEnabled: false,
+      gridType: 'square', // off -> square -> hex
+      gridSize: MILTON_DEFAULT_SCALE * 48,
+      workingStroke: null,
+      previewStrokes: [],
+      freePolyPoints: [],
+      hoverCanvasPos: null,
+      cursorScreenPos: null,
+      isShiftSizing: false,
+      shiftAnchorPos: null,
+      marquee: null,
+      selection: null, // { strokeIds: Set, imageLayerIds: Set, bounds: {minX,minY,maxX,maxY} }
+    };
+
+    this.clipboard = null;
+    this.undoStack = [];
+    this.redoStack = [];
+    this.maxHistory = 50;
+
+    // Interaction flags
+    this.isSpaceDown = false;
+    this.isShiftBrushSizing = false;
+    this.shiftSizeOriginX = 0;
+    this.shiftSizeStart = 8;
+    this.peekOutSavedView = null;
+    this.pointerMode = null; // 'pan' | 'rotate' | 'drag-zoom' | 'draw' | 'shape' | 'marquee' | 'transform'
+    this.dragOriginScreen = null;
+    this.dragOriginCanvas = null;
+    this.panStartCenter = null;
+    this.rotateStartAngle = 0;
+    this.dragZoomStartScale = MILTON_DEFAULT_SCALE;
+    this.transformCtx = null;
+    this.distortCtx = null;
+    this.activeTouches = new Map();
+    this.pinchCtx = null;
+    this.smoothPos = null;
+    this.needsRender = true;
+
+    this.initDesktopHeartbeat();
+
+    this.statusTimer = null;
+    this.panelManager = new PanelManager();
+    this.toolbar = new ToolbarManager(this);
+    this.shapeEditor = new ShapeEditorModal(() => {
+      this.renderShapesGrid();
+      this.setStatus('Formas actualizadas.');
+    });
+
+    this.initNewDocument(false);
+    this.bindUI();
+    this.bindCanvasEvents();
+    this.bindKeyboardAndPaste();
+    this.bindDragDrop();
+    this.handleResize();
+    window.addEventListener('resize', () => this.handleResize());
+
+    this.applyOptionsToUI();
+    this.renderSwatches();
+    this.renderShapesGrid();
+    this.renderLayersList();
+    this.syncQuickSliders();
+    this.startLoop();
+    this.restoreLastCanvas();
+  }
+
+  b64EncodeUtf8(str) {
+    const bytes = new TextEncoder().encode(str || '');
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  b64DecodeUtf8(b64) {
+    if (!b64) return '';
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+
+  async restoreLastCanvas() {
+    // 1. If launched via double-clicking a .mlt file with Milliton.exe, open that file first
+    if (this.desktopToken) {
+      try {
+        const res = await fetch('/__api/initial', {
+          headers: { 'X-Milliton-Token': this.desktopToken },
+          cache: 'no-store',
+        });
+        if (res.status === 200) {
+          const buf = await res.arrayBuffer();
+          this.nativeFilePath = this.b64DecodeUtf8(res.headers.get('X-File-Path'));
+          const fname = this.b64DecodeUtf8(res.headers.get('X-File-Name')) || 'Sin título.mlt';
+          await this.loadMltBuffer(buf, fname, true);
+          return;
+        }
+      } catch {}
+    }
+
+    // 2. Otherwise restore last opened/saved canvas from IndexedDB
+    const rec = await idbLoadLastCanvas();
+    if (!rec || !rec.bytes) return;
+    try {
+      const buf = rec.bytes instanceof Uint8Array
+        ? rec.bytes.buffer.slice(rec.bytes.byteOffset, rec.bytes.byteOffset + rec.bytes.byteLength)
+        : rec.bytes;
+      if (rec.nativeFilePath) this.nativeFilePath = rec.nativeFilePath;
+      await this.loadMltBuffer(buf, rec.name || 'Sin título.mlt', false);
+      if (rec.handle) {
+        this.fileHandle = rec.handle;
+      }
+      this.setStatus(`Restaurado último lienzo: ${this.docName}`);
+    } catch (err) {
+      console.warn('No se pudo restaurar último lienzo:', err);
+    }
+  }
+
+  initDesktopHeartbeat() {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('app') !== '1') return;
+    setInterval(() => {
+      fetch('/__ping', { cache: 'no-store' }).catch(() => {});
+    }, 2000);
+    window.addEventListener('beforeunload', () => {
+      try {
+        navigator.sendBeacon('/__bye');
+      } catch {}
+    });
+  }
+
+  loadPalette() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(PALETTE_KEY) || 'null');
+      if (Array.isArray(saved) && saved.length > 0) return saved;
+    } catch {}
+    return [...DEFAULT_PALETTE];
+  }
+
+  savePalette() {
+    try {
+      localStorage.setItem(PALETTE_KEY, JSON.stringify(this.state.palette));
+    } catch {}
+  }
+
+  pushRecentColor(hex) {
+    if (!hex) return;
+    const norm = hex.toLowerCase();
+    const list = this.state.recentColors.filter((c) => c.toLowerCase() !== norm);
+    list.unshift(norm);
+    this.state.recentColors = list.slice(0, 12);
+    this.renderSwatches();
+  }
+
+  loadSettings() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}');
+      return {
+        lang: ['es', 'en', 'pt'].includes(saved.lang) ? saved.lang : 'en',
+        saveImages: saved.saveImages !== false,
+        saveMode: saved.saveMode === 'sidecar' ? 'sidecar' : 'embedded',
+        showDndShapes: !!saved.showDndShapes,
+      };
+    } catch {
+      return { lang: 'en', saveImages: true, saveMode: 'embedded', showDndShapes: false };
+    }
+  }
+
+  persistSettings() {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.settings));
+  }
+
+  initNewDocument(pushUndo = true) {
+    if (pushUndo) this.pushHistory();
+    this.docName = 'Untitled.mlt';
+    this.fileHandle = null;
+    this.nativeFilePath = null;
+    this.nextLayerId = 2;
+    this.nextStrokeId = 1;
+    this.state.layers = [
+      {
+        id: 1,
+        type: 'vector',
+        name: 'Capa 1',
+        visible: true,
+        flags: LayerFlags.VISIBLE,
+        alpha: 1.0,
+        locked: false,
+        parentId: null,
+        strokes: [],
+        effects: [],
+      },
+    ];
+    this.state.activeLayerId = 1;
+    this.state.selectedLayerIds = new Set([1]);
+    this.state.view = {
+      screenSize: [this.renderer.width, this.renderer.height],
+      scale: MILTON_DEFAULT_SCALE,
+      zoomCenter: [this.renderer.width / 2, this.renderer.height / 2],
+      panCenter: [0, 0],
+      backgroundColor: [1, 1, 1],
+      workingLayerId: 1,
+      angle: 0,
+    };
+    this.state.selection = null;
+    this.state.freePolyPoints = [];
+    this.undoStack = [];
+    this.redoStack = [];
+    document.getElementById('doc-name').textContent = this.docName;
+    document.getElementById('bg-color-input').value = '#ffffff';
+    this.renderLayersList();
+    this.updateSelectionBar();
+    this.requestRender();
+  }
+
+  // ==================== HISTORY (UNDO/REDO) ====================
+
+  snapshotDocument() {
+    return {
+      activeLayerId: this.state.activeLayerId,
+      selectedLayerIds: Array.from(this.state.selectedLayerIds),
+      nextLayerId: this.nextLayerId,
+      nextStrokeId: this.nextStrokeId,
+      backgroundColor: [...this.state.view.backgroundColor],
+      layers: this.state.layers.map((l) => {
+        if (l.type === 'image') {
+          const { _img, ...rest } = l;
+          return { ...rest };
+        }
+        if (l.type === 'group') {
+          return { ...l };
+        }
+        return {
+          ...l,
+          strokes: l.strokes.map((s) => ({
+            id: s.id,
+            flags: s.flags,
+            layerId: s.layerId,
+            brush: { ...s.brush, color: [...s.brush.color] },
+            points: s.points.map((p) => [p[0], p[1]]),
+            pressures: s.pressures ? [...s.pressures] : undefined,
+          })),
+          effects: (l.effects || []).map((e) => ({ ...e })),
+        };
+      }),
+    };
+  }
+
+  restoreSnapshot(snap) {
+    this.state.activeLayerId = snap.activeLayerId;
+    this.state.selectedLayerIds = new Set(snap.selectedLayerIds || [snap.activeLayerId]);
+    this.nextLayerId = snap.nextLayerId;
+    this.nextStrokeId = snap.nextStrokeId;
+    this.state.view.backgroundColor = [...snap.backgroundColor];
+    document.getElementById('bg-color-input').value = rgb01ToHex(snap.backgroundColor);
+
+    const imgCache = new Map();
+    for (const l of this.state.layers) {
+      if (l.type === 'image' && l._img) imgCache.set(l.dataUrl, l._img);
+    }
+
+    this.state.layers = snap.layers.map((l) => {
+      if (l.type === 'image') {
+        const clone = { ...l };
+        if (imgCache.has(l.dataUrl)) {
+          clone._img = imgCache.get(l.dataUrl);
+        } else {
+          this.hydrateImageLayer(clone);
+        }
+        return clone;
+      }
+      if (l.type === 'group') {
+        return { ...l };
+      }
+      return {
+        ...l,
+        strokes: l.strokes.map((s) => ({
+          ...s,
+          brush: { ...s.brush, color: [...s.brush.color] },
+          points: s.points.map((p) => [p[0], p[1]]),
+          pressures: s.pressures ? [...s.pressures] : undefined,
+        })),
+        effects: (l.effects || []).map((e) => ({ ...e })),
+      };
+    });
+
+    this.state.selection = null;
+    this.updateSelectionBar();
+    this.renderLayersList();
+    this.requestRender();
+  }
+
+  pushHistory() {
+    this.undoStack.push(this.snapshotDocument());
+    if (this.undoStack.length > this.maxHistory) this.undoStack.shift();
+    this.redoStack = [];
+  }
+
+  undo() {
+    if (this.undoStack.length === 0) return;
+    this.redoStack.push(this.snapshotDocument());
+    const prev = this.undoStack.pop();
+    this.restoreSnapshot(prev);
+    this.setStatus('Deshacer');
+  }
+
+  redo() {
+    if (this.redoStack.length === 0) return;
+    this.undoStack.push(this.snapshotDocument());
+    const next = this.redoStack.pop();
+    this.restoreSnapshot(next);
+    this.setStatus('Rehacer');
+  }
+
+  // ==================== LOOP & RESIZE ====================
+
+  handleResize() {
+    const rect = this.stageEl.getBoundingClientRect();
+    this.renderer.resize(rect.width, rect.height);
+    this.state.view.screenSize = [this.renderer.width, this.renderer.height];
+    this.state.view.zoomCenter = [this.renderer.width / 2, this.renderer.height / 2];
+    this.requestRender();
+  }
+
+  requestRender(sceneChanged = true) {
+    if (sceneChanged) this.renderer.invalidateScene();
+    this.needsRender = true;
+  }
+
+  startLoop() {
+    const tick = () => {
+      if (this.needsRender) {
+        this.renderer.render(this.state);
+        this.needsRender = false;
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+
+  // ==================== UI BINDINGS ====================
+
+  bindUI() {
+    // Topbar
+    document.getElementById('btn-new').addEventListener('click', () => {
+      if (confirm('¿Crear un lienzo nuevo? Se perderán los cambios no guardados.')) {
+        idbClearLastCanvas();
+        this.initNewDocument(false);
+        this.setStatus('Nuevo lienzo creado.');
+      }
+    });
+    document.getElementById('btn-open').addEventListener('click', () => this.openMltDialog());
+    document.getElementById('btn-save').addEventListener('click', () => this.saveMltDialog(false));
+    document.getElementById('btn-save-as').addEventListener('click', () => this.saveMltDialog(true));
+    document.getElementById('btn-export-png').addEventListener('click', () => this.openExportPngModal());
+    document.getElementById('btn-import-img').addEventListener('click', () => {
+      document.getElementById('file-import-img').click();
+    });
+
+    // Export PNG modal (A4 preview + battle grid + ink saver)
+    const pngModal = document.getElementById('export-png-modal');
+    const pngW = document.getElementById('png-width');
+    const pngH = document.getElementById('png-height');
+    const expGridType = document.getElementById('exp-grid-type');
+    const expGridOpts = document.getElementById('exp-grid-opts');
+    const expGridSize = document.getElementById('exp-grid-size');
+    const expGridUnit = document.getElementById('exp-grid-unit');
+    const expGridColor = document.getElementById('exp-grid-color');
+    const expGridWidth = document.getElementById('exp-grid-width');
+    const expGridOpacity = document.getElementById('exp-grid-opacity');
+    const pngInkSaver = document.getElementById('png-ink-saver');
+    const pngTransparent = document.getElementById('png-transparent');
+
+    const syncExpGridUI = () => {
+      expGridOpts.classList.toggle('disabled', expGridType.value === 'none');
+      this.updateA4ExportPreview();
+    };
+
+    document.getElementById('btn-close-export-png').addEventListener('click', () => pngModal.classList.add('hidden'));
+    pngModal.querySelectorAll('[data-png-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const p = btn.dataset.pngPreset;
+        if (p === '1x') {
+          pngW.value = Math.round(this.renderer.width);
+          pngH.value = Math.round(this.renderer.height);
+        } else if (p === '2x') {
+          pngW.value = Math.min(16384, Math.round(this.renderer.width * 2));
+          pngH.value = Math.min(16384, Math.round(this.renderer.height * 2));
+        } else if (p === 'a4v') {
+          pngW.value = 2480;
+          pngH.value = 3508;
+        } else if (p === 'a4h') {
+          pngW.value = 3508;
+          pngH.value = 2480;
+        }
+        this.updateA4ExportPreview();
+      });
+    });
+
+    [pngW, pngH, expGridType, expGridSize, expGridUnit, expGridColor, expGridWidth, expGridOpacity, pngInkSaver, pngTransparent].forEach((el) => {
+      el.addEventListener('input', syncExpGridUI);
+      el.addEventListener('change', syncExpGridUI);
+    });
+
+    document.getElementById('btn-confirm-export-png').addEventListener('click', () => {
+      const opts = this.readExportPngOptions();
+      pngModal.classList.add('hidden');
+      this.exportPng(opts);
+    });
+
+    // Battle Grid floating panel controls
+    document.getElementById('bg-type-tabs').querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.state.battleGridType = btn.dataset.bgType;
+        document.getElementById('bg-type-tabs').querySelectorAll('.tab-btn').forEach((b) =>
+          b.classList.toggle('active', b === btn)
+        );
+      });
+    });
+    document.getElementById('bg-cell-size').addEventListener('input', (e) => {
+      this.state.battleGridCellSize = Math.max(0.5, parseFloat(e.target.value) || 60);
+    });
+    document.getElementById('bg-cell-unit').addEventListener('change', (e) => {
+      this.state.battleGridCellUnit = e.target.value;
+      const inp = document.getElementById('bg-cell-size');
+      if (e.target.value === 'cm' && parseFloat(inp.value) > 20) {
+        inp.value = '2.54';
+        this.state.battleGridCellSize = 2.54;
+      } else if (e.target.value === 'px' && parseFloat(inp.value) < 10) {
+        inp.value = '60';
+        this.state.battleGridCellSize = 60;
+      }
+    });
+
+    document.getElementById('btn-undo').addEventListener('click', () => this.undo());
+    document.getElementById('btn-redo').addEventListener('click', () => this.redo());
+    document.getElementById('mob-undo').addEventListener('click', () => this.undo());
+    document.getElementById('mob-redo').addEventListener('click', () => this.redo());
+
+    // Mobile adaptive dock tabs (bottom in portrait, side in landscape)
+    const mobDockBtns = Array.from(document.querySelectorAll('.mob-dock-btn'));
+    const closeAllMobPanels = () => {
+      document.querySelectorAll('.float-panel.mob-open').forEach((p) => p.classList.remove('mob-open'));
+      mobDockBtns.forEach((b) => b.classList.remove('active'));
+    };
+    mobDockBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const panel = document.getElementById(btn.dataset.mobPanel);
+        if (!panel) return;
+        const wasOpen = panel.classList.contains('mob-open');
+        closeAllMobPanels();
+        if (!wasOpen) {
+          panel.classList.remove('hidden', 'collapsed');
+          panel.classList.add('mob-open');
+          btn.classList.add('active');
+        }
+      });
+    });
+    document.querySelectorAll('.float-panel [data-close]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const panel = btn.closest('.float-panel');
+        if (panel) panel.classList.remove('mob-open');
+        mobDockBtns.forEach((b) => {
+          if (panel && b.dataset.mobPanel === panel.id) b.classList.remove('active');
+        });
+      });
+    });
+    document.getElementById('btn-cut').addEventListener('click', () => this.cutSelection());
+    document.getElementById('btn-copy').addEventListener('click', () => this.copySelection());
+    document.getElementById('btn-paste').addEventListener('click', () => this.pasteClipboard());
+    document.getElementById('btn-dup').addEventListener('click', () => this.duplicateSelection());
+    document.getElementById('btn-del').addEventListener('click', () => this.deleteSelection());
+
+    document.getElementById('btn-grid').addEventListener('click', () => this.cycleGrid());
+    document.getElementById('btn-reset-view').addEventListener('click', () => this.resetView());
+    document.getElementById('btn-canvas-rot-l').addEventListener('click', () => {
+      this.state.view.angle -= Math.PI / 12;
+      this.updateViewStatus();
+      this.requestRender(true);
+    });
+    document.getElementById('btn-canvas-rot-r').addEventListener('click', () => {
+      this.state.view.angle += Math.PI / 12;
+      this.updateViewStatus();
+      this.requestRender(true);
+    });
+    document.getElementById('btn-canvas-rot-reset').addEventListener('click', () => {
+      this.state.view.angle = 0;
+      this.updateViewStatus();
+      this.requestRender(true);
+    });
+    document.getElementById('btn-toggle-hud').addEventListener('click', () => {
+      document.getElementById('app').classList.toggle('hud-hidden');
+    });
+
+    // About modal
+    const aboutModal = document.getElementById('about-modal');
+    document.getElementById('btn-about').addEventListener('click', () => aboutModal.classList.remove('hidden'));
+    document.getElementById('btn-close-about').addEventListener('click', () => aboutModal.classList.add('hidden'));
+    document.getElementById('btn-ok-about').addEventListener('click', () => aboutModal.classList.add('hidden'));
+    aboutModal.addEventListener('click', (e) => {
+      if (e.target === aboutModal) aboutModal.classList.add('hidden');
+    });
+
+    // Shortcuts modal
+    const scModal = document.getElementById('shortcuts-modal');
+    document.getElementById('btn-shortcuts').addEventListener('click', () => {
+      this.renderShortcutsModal();
+      scModal.classList.remove('hidden');
+    });
+    document.getElementById('btn-close-shortcuts').addEventListener('click', () => {
+      scModal.classList.add('hidden');
+    });
+    scModal.addEventListener('click', (e) => {
+      if (e.target === scModal) scModal.classList.add('hidden');
+    });
+
+    // Options modal
+    const optionsModal = document.getElementById('options-modal');
+    const optLang = document.getElementById('opt-lang');
+    const optShowDnd = document.getElementById('opt-show-dnd');
+    const optSaveImages = document.getElementById('opt-save-images');
+    const optModeGroup = document.getElementById('opt-mode-group');
+
+    const syncModalControls = () => {
+      optLang.value = this.settings.lang || 'en';
+      optShowDnd.checked = !!this.settings.showDndShapes;
+      optSaveImages.checked = this.settings.saveImages;
+      optModeGroup.classList.toggle('disabled', !optSaveImages.checked);
+      optionsModal.querySelectorAll('input[name="mlt-save-mode"]').forEach((r) => {
+        r.checked = r.value === this.settings.saveMode;
+      });
+    };
+
+    document.getElementById('btn-options').addEventListener('click', () => {
+      syncModalControls();
+      optionsModal.classList.remove('hidden');
+    });
+    optSaveImages.addEventListener('change', () => {
+      optModeGroup.classList.toggle('disabled', !optSaveImages.checked);
+    });
+    document.getElementById('btn-close-options').addEventListener('click', () => {
+      optionsModal.classList.add('hidden');
+    });
+    document.getElementById('btn-apply-options').addEventListener('click', () => {
+      this.settings.lang = optLang.value || 'en';
+      this.settings.showDndShapes = optShowDnd.checked;
+      this.settings.saveImages = optSaveImages.checked;
+      const checked = optionsModal.querySelector('input[name="mlt-save-mode"]:checked');
+      if (checked) this.settings.saveMode = checked.value;
+      this.persistSettings();
+      this.applyOptionsToUI();
+      optionsModal.classList.add('hidden');
+      this.setStatus(this.settings.lang === 'en' ? 'Options saved.' : this.settings.lang === 'pt' ? 'Opções salvas.' : 'Opciones guardadas.');
+    });
+    document.getElementById('btn-load-sidecar').addEventListener('click', () => {
+      document.getElementById('file-open-sidecar').click();
+      optionsModal.classList.add('hidden');
+    });
+
+    // File inputs
+    document.getElementById('file-open-mlt').addEventListener('change', async (e) => {
+      const f = e.target.files?.[0];
+      if (f) await this.loadMltFile(f);
+      e.target.value = '';
+    });
+    document.getElementById('file-open-sidecar').addEventListener('change', async (e) => {
+      const f = e.target.files?.[0];
+      if (f) await this.loadSidecarFile(f);
+      e.target.value = '';
+    });
+    document.getElementById('file-import-img').addEventListener('change', async (e) => {
+      const files = Array.from(e.target.files || []);
+      for (const f of files) await this.importImageFile(f);
+      e.target.value = '';
+    });
+
+    // Quick bottom sliders (windowless)
+    document.getElementById('qs-color-btn').addEventListener('click', () => {
+      const p = document.getElementById('panel-brush');
+      if (!p) return;
+      p.classList.toggle('hidden');
+      if (!p.classList.contains('hidden')) {
+        p.classList.remove('collapsed');
+        this.panelManager.bringToFront(p);
+      }
+    });
+    document.getElementById('qs-size').addEventListener('input', (e) => {
+      const v = parseInt(e.target.value, 10);
+      if (this.state.tool === 'eraser') this.state.eraserSize = v;
+      else this.state.brushSize = v;
+      this.syncQuickSliders();
+      this.requestRender(false);
+    });
+    document.getElementById('qs-opacity').addEventListener('input', (e) => {
+      const v = parseInt(e.target.value, 10);
+      this.state.opacity = v / 100;
+      this.syncQuickSliders();
+    });
+    document.getElementById('qs-hide').addEventListener('click', () => {
+      this.state.quickSlidersHidden = true;
+      this.syncQuickSliders();
+    });
+    document.getElementById('btn-show-sliders').addEventListener('click', () => {
+      this.state.quickSlidersHidden = false;
+      this.syncQuickSliders();
+    });
+    document.getElementById('qs-sym-mode').addEventListener('click', () => {
+      const modes = ['vertical', 'horizontal', 'quad', 'radial6', 'radial8'];
+      const nextIdx = (modes.indexOf(this.state.symmetry.mode) + 1) % modes.length;
+      this.state.symmetry.mode = modes[nextIdx];
+      this.syncQuickSliders();
+      this.requestRender(false);
+    });
+
+    document.getElementById('btn-open-shape-editor').addEventListener('click', () => this.shapeEditor.open());
+    const btnShapeFill = document.getElementById('btn-shape-fill');
+    btnShapeFill.addEventListener('click', () => {
+      this.state.shapeFilled = !this.state.shapeFilled;
+      btnShapeFill.textContent = t(this.settings.lang, this.state.shapeFilled ? 'fill_on' : 'fill_off');
+      btnShapeFill.classList.toggle('active', this.state.shapeFilled);
+    });
+    document.getElementById('mob-shape-ratio').addEventListener('click', (e) => {
+      this.state.mobLockShapeRatio = !this.state.mobLockShapeRatio;
+      e.currentTarget.classList.toggle('active', this.state.mobLockShapeRatio);
+    });
+
+    const shapeAngleInput = document.getElementById('shape-angle');
+    const setShapeAngle = (deg) => {
+      let n = Math.round(deg) % 360;
+      if (n < 0) n += 360;
+      this.state.shapeAngleDeg = n;
+      shapeAngleInput.value = String(n);
+    };
+    shapeAngleInput.addEventListener('input', () => {
+      this.state.shapeAngleDeg = parseFloat(shapeAngleInput.value) || 0;
+    });
+    document.getElementById('btn-shape-rot-l').addEventListener('click', () => setShapeAngle(this.state.shapeAngleDeg - 15));
+    document.getElementById('btn-shape-rot-r').addEventListener('click', () => setShapeAngle(this.state.shapeAngleDeg + 15));
+
+    // Selection floating bar
+    document.getElementById('mob-sel-ratio').addEventListener('click', (e) => {
+      this.state.mobLockSelRatio = !this.state.mobLockSelRatio;
+      e.currentTarget.classList.toggle('active', this.state.mobLockSelRatio);
+    });
+    document.getElementById('sel-distort').addEventListener('click', () => this.toggleDistortMode());
+    document.getElementById('sel-copy').addEventListener('click', () => this.copySelection());
+    document.getElementById('sel-dup').addEventListener('click', () => this.duplicateSelection());
+    document.getElementById('sel-flip-h').addEventListener('click', () => this.flipSelection(true, false));
+    document.getElementById('sel-flip-v').addEventListener('click', () => this.flipSelection(false, true));
+    document.getElementById('sel-to-shape').addEventListener('click', () => this.saveSelectionAsCustomShape());
+    document.getElementById('sel-delete').addEventListener('click', () => this.deleteSelection());
+
+    // Brush & color controls
+    const colorInput = document.getElementById('color-input');
+    colorInput.addEventListener('input', () => {
+      this.state.color = colorInput.value;
+      this.syncQuickSliders();
+    });
+
+    document.getElementById('btn-palette-add').addEventListener('click', () => {
+      const norm = this.state.color.toLowerCase();
+      if (!this.state.palette.some((c) => c.toLowerCase() === norm)) {
+        this.state.palette.push(norm);
+        this.savePalette();
+        this.renderSwatches();
+      }
+    });
+
+    const btnPalDel = document.getElementById('btn-palette-del');
+    btnPalDel.addEventListener('click', () => {
+      this.state.paletteDeleteMode = !this.state.paletteDeleteMode;
+      btnPalDel.classList.toggle('active', this.state.paletteDeleteMode);
+      document.getElementById('palette-swatches').classList.toggle('delete-mode', this.state.paletteDeleteMode);
+    });
+    document.getElementById('bg-color-input').addEventListener('input', (e) => {
+      this.state.view.backgroundColor = hexToRgb01(e.target.value);
+      this.requestRender();
+    });
+
+    const sliderSize = document.getElementById('slider-size');
+    sliderSize.addEventListener('input', () => {
+      const v = parseInt(sliderSize.value, 10);
+      if (this.state.tool === 'eraser') this.state.eraserSize = v;
+      else this.state.brushSize = v;
+      this.syncQuickSliders();
+      this.requestRender(false);
+    });
+
+    const sliderOpacity = document.getElementById('slider-opacity');
+    sliderOpacity.addEventListener('input', () => {
+      const v = parseInt(sliderOpacity.value, 10);
+      this.state.opacity = v / 100;
+      this.syncQuickSliders();
+    });
+
+    document.getElementById('chk-pressure').addEventListener('change', (e) => {
+      this.state.usePressure = e.target.checked;
+    });
+    document.getElementById('chk-smooth').addEventListener('change', (e) => {
+      this.state.useSmoothing = e.target.checked;
+    });
+
+    // Shape category tabs
+    document.getElementById('shape-tabs').querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.state.shapeCategory = btn.dataset.cat;
+        document.getElementById('shape-tabs').querySelectorAll('.tab-btn').forEach((b) =>
+          b.classList.toggle('active', b === btn)
+        );
+        this.renderShapesGrid();
+      });
+    });
+
+    // Layers buttons
+    document.getElementById('btn-add-group-layer').addEventListener('click', () => this.addGroupLayer());
+    document.getElementById('btn-add-vector-layer').addEventListener('click', () => this.addVectorLayer());
+    document.getElementById('btn-add-img-layer').addEventListener('click', () => {
+      document.getElementById('file-import-img').click();
+    });
+    document.getElementById('btn-group-selected').addEventListener('click', () => this.groupSelectedLayers());
+    document.getElementById('btn-ungroup-selected').addEventListener('click', () => this.ungroupSelectedLayers());
+    document.getElementById('btn-select-layers-canvas').addEventListener('click', () => this.selectSelectedLayersOnCanvas());
+  }
+
+  syncQuickSliders() {
+    const isDrawingTool = ['brush', 'eraser', 'shape', 'battlegrid', 'ruler', 'symmetry', 'bucket'].includes(this.state.tool);
+    const sz = this.state.tool === 'eraser' ? this.state.eraserSize : this.state.brushSize;
+    const op = Math.round(this.state.opacity * 100);
+
+    document.getElementById('slider-size').value = sz;
+    document.getElementById('val-size').textContent = `${sz} px`;
+    document.getElementById('slider-opacity').value = op;
+    document.getElementById('val-opacity').textContent = `${op}%`;
+
+    const qsBar = document.getElementById('quick-sliders');
+    const qsRestore = document.getElementById('btn-show-sliders');
+    document.getElementById('qs-size').value = sz;
+    document.getElementById('qs-size-val').textContent = `${sz}`;
+    document.getElementById('qs-opacity').value = op;
+    document.getElementById('qs-opacity-val').textContent = `${op}%`;
+    document.getElementById('qs-color-btn').style.background = this.state.color;
+
+    const symBtn = document.getElementById('qs-sym-mode');
+    if (symBtn) {
+      symBtn.classList.toggle('hidden', !this.state.symmetry.active);
+      const modeNames = { vertical: 'Sim: V', horizontal: 'Sim: H', quad: 'Sim: 4x', radial6: 'Sim: 6x', radial8: 'Sim: 8x' };
+      symBtn.textContent = modeNames[this.state.symmetry.mode] || 'Sim: V';
+    }
+
+    if (!isDrawingTool) {
+      qsBar.classList.add('hidden');
+      qsRestore.classList.add('hidden');
+    } else if (this.state.quickSlidersHidden) {
+      qsBar.classList.add('hidden');
+      qsRestore.classList.remove('hidden');
+    } else {
+      qsBar.classList.remove('hidden');
+      qsRestore.classList.add('hidden');
+    }
+  }
+
+  setTool(tool) {
+    this.finishFreePolygon();
+
+    // Ruler & Symmetry act as interactive guides that toggle on/off and draw with brush
+    if (tool === 'ruler') {
+      const wasActive = this.state.ruler.active && this.state.tool === 'ruler';
+      if (wasActive) {
+        this.state.ruler.active = false;
+        tool = 'brush';
+      } else {
+        if (!this.state.ruler.active) {
+          const [cx, cy] = screenToCanvas(this.state.view, this.renderer.width / 2, this.renderer.height / 2);
+          this.state.ruler.cx = cx;
+          this.state.ruler.cy = cy;
+          this.state.ruler.angle = this.state.view.angle;
+        }
+        this.state.ruler.active = true;
+      }
+    } else if (tool === 'symmetry') {
+      const wasActive = this.state.symmetry.active && this.state.tool === 'symmetry';
+      if (wasActive) {
+        this.state.symmetry.active = false;
+        tool = 'brush';
+      } else {
+        if (!this.state.symmetry.active) {
+          const [cx, cy] = screenToCanvas(this.state.view, this.renderer.width / 2, this.renderer.height / 2);
+          this.state.symmetry.cx = cx;
+          this.state.symmetry.cy = cy;
+        }
+        this.state.symmetry.active = true;
+      }
+    }
+
+    this.state.tool = tool;
+    this.toolbar?.onToolActivated(tool);
+
+    // Contextual auto-open/close of Shapes & BattleGrid panels on desktop
+    const isMobile = window.matchMedia('(max-width: 900px)').matches;
+    if (!isMobile) {
+      const shapesPanel = document.getElementById('panel-shapes');
+      const bgPanel = document.getElementById('panel-battlegrid');
+      if (tool === 'shape') {
+        shapesPanel?.classList.remove('hidden', 'collapsed');
+        if (shapesPanel) this.panelManager.bringToFront(shapesPanel);
+        bgPanel?.classList.add('hidden');
+      } else if (tool === 'battlegrid') {
+        bgPanel?.classList.remove('hidden', 'collapsed');
+        if (bgPanel) this.panelManager.bringToFront(bgPanel);
+        shapesPanel?.classList.add('hidden');
+      } else {
+        shapesPanel?.classList.add('hidden');
+        bgPanel?.classList.add('hidden');
+      }
+    }
+
+    if (tool === 'pan') this.canvasEl.style.cursor = 'grab';
+    else if (tool === 'eyedropper') this.canvasEl.style.cursor = 'copy';
+    else if (tool === 'select-rect' || tool === 'select-lasso') this.canvasEl.style.cursor = 'default';
+    else this.canvasEl.style.cursor = 'crosshair';
+
+    this.syncQuickSliders();
+    this.requestRender(false);
+  }
+
+  renderShortcutsModal() {
+    const lang = this.settings.lang || 'es';
+    const data = {
+      es: [
+        {
+          title: 'Herramientas',
+          items: [
+            ['B / E / I', 'Pincel / Borrador / Cuentagotas'],
+            ['S / K', 'Selección rect. / Lazo (capa actual)'],
+            ['C', 'Recorte / Snap (todas las capas)'],
+            ['U / L / R', 'Formas / Línea / Rectángulo'],
+            ['T / F / H', 'Grilla batalla / Bote pintura / Mano'],
+            ['W / Y', 'Regla / Simetría'],
+          ],
+        },
+        {
+          title: 'Navegación y Vista',
+          items: [
+            ['Espacio + Arrastrar', 'Mover lienzo'],
+            ['Rueda / Ctrl + Arrastrar', 'Zoom'],
+            ['Ctrl + = / Ctrl + -', 'Acercar / Alejar'],
+            ['Alt + Arrastrar / Alt + Rueda', 'Rotar lienzo'],
+            ['` (mantener)', 'Peek Out (alejar temporalmente)'],
+            ['Ctrl + 0', 'Restablecer vista (100%, 0°)'],
+            ['G / M / Tab', 'Grilla / Menú / Ocultar HUD'],
+          ],
+        },
+        {
+          title: 'Pincel y Formas',
+          items: [
+            ['Shift + Mover mouse', 'Tamaño de pincel/forma (anclado)'],
+            ['[ / ]', 'Reducir / aumentar tamaño'],
+            ['1 – 9, 0', 'Opacidad 10% – 100%'],
+            ['Ctrl (al arrastrar)', 'Bloquear proporción / 15°'],
+            ['Rueda (al arrastrar forma)', 'Rotar forma ±15° en vivo'],
+            ['Enter / Doble click', 'Cerrar polígono libre'],
+          ],
+        },
+        {
+          title: 'Edición, Capas y Archivo',
+          items: [
+            ['Ctrl + Z / Ctrl + Y', 'Deshacer / Rehacer'],
+            ['Ctrl + C / X / V / D', 'Copiar / Cortar / Pegar / Duplicar'],
+            ['Supr / Esc', 'Eliminar selección / Deseleccionar'],
+            ['Ctrl + G', 'Agrupar capas seleccionadas'],
+            ['Ctrl / Shift + Click (Capas)', 'Selección múltiple de capas'],
+            ['Ctrl + N / O / S / Shift+S', 'Nuevo / Abrir / Guardar / Como'],
+            ['Ctrl + E / Ctrl + Shift + I', 'Exportar PNG (A4) / Importar imagen'],
+          ],
+        },
+      ],
+      en: [
+        {
+          title: 'Tools',
+          items: [
+            ['B / E / I', 'Brush / Eraser / Eyedropper'],
+            ['S / K', 'Rect / Lasso select (active layer)'],
+            ['C', 'Crop / Snap (all layers)'],
+            ['U / L / R', 'Shapes / Line / Rectangle'],
+            ['T / F / H', 'Battle Grid / Bucket Fill / Pan'],
+          ],
+        },
+        {
+          title: 'View & Navigation',
+          items: [
+            ['Space + Drag', 'Pan canvas'],
+            ['Wheel / Ctrl + Drag', 'Zoom'],
+            ['Ctrl + = / Ctrl + -', 'Zoom in / out'],
+            ['Alt + Drag / Alt + Wheel', 'Rotate canvas'],
+            ['` (hold)', 'Peek Out'],
+            ['Ctrl + 0', 'Reset view (100%, 0°)'],
+            ['G / M / Tab', 'Grid / Menu bar / Hide HUD'],
+          ],
+        },
+        {
+          title: 'Brush & Shapes',
+          items: [
+            ['Shift + Move mouse', 'Resize brush/shape (anchored)'],
+            ['[ / ]', 'Decrease / increase size'],
+            ['1 – 9, 0', 'Opacity 10% – 100%'],
+            ['Ctrl (while dragging)', 'Lock aspect ratio / 15°'],
+            ['Wheel (dragging shape)', 'Rotate shape ±15° live'],
+            ['Enter / Double-click', 'Finish free polygon'],
+          ],
+        },
+        {
+          title: 'Edit, Layers & File',
+          items: [
+            ['Ctrl + Z / Ctrl + Y', 'Undo / Redo'],
+            ['Ctrl + C / X / V / D', 'Copy / Cut / Paste / Duplicate'],
+            ['Del / Esc', 'Delete selection / Deselect'],
+            ['Ctrl + G', 'Group selected layers'],
+            ['Ctrl / Shift + Click (Layers)', 'Multi-select layers'],
+            ['Ctrl + N / O / S / Shift+S', 'New / Open / Save / Save As'],
+            ['Ctrl + E / Ctrl + Shift + I', 'Export PNG (A4) / Import image'],
+          ],
+        },
+      ],
+      pt: [
+        {
+          title: 'Ferramentas',
+          items: [
+            ['B / E / I', 'Pincel / Borracha / Conta-gotas'],
+            ['S / K', 'Seleção ret. / Laço (camada atual)'],
+            ['C', 'Recorte / Snap (todas as camadas)'],
+            ['U / L / R', 'Formas / Linha / Retângulo'],
+            ['T / F / H', 'Grade batalha / Balde / Mão'],
+          ],
+        },
+        {
+          title: 'Navegação e Visualização',
+          items: [
+            ['Espaço + Arrastar', 'Mover tela'],
+            ['Roda / Ctrl + Arrastar', 'Zoom'],
+            ['Ctrl + = / Ctrl + -', 'Aproximar / Afastar'],
+            ['Alt + Arrastar / Alt + Roda', 'Girar tela'],
+            ['` (segurar)', 'Peek Out'],
+            ['Ctrl + 0', 'Redefinir vista (100%, 0°)'],
+            ['G / M / Tab', 'Grade / Menu / Ocultar HUD'],
+          ],
+        },
+        {
+          title: 'Pincel e Formas',
+          items: [
+            ['Shift + Mover mouse', 'Tamanho do pincel/forma (ancorado)'],
+            ['[ / ]', 'Diminuir / aumentar tamanho'],
+            ['1 – 9, 0', 'Opacidade 10% – 100%'],
+            ['Ctrl (ao arrastar)', 'Travar proporção / 15°'],
+            ['Roda (arrastando forma)', 'Girar forma ±15° ao vivo'],
+            ['Enter / Clique duplo', 'Fechar polígono livre'],
+          ],
+        },
+        {
+          title: 'Edição, Camadas e Arquivo',
+          items: [
+            ['Ctrl + Z / Ctrl + Y', 'Desfazer / Refazer'],
+            ['Ctrl + C / X / V / D', 'Copiar / Recortar / Colar / Duplicar'],
+            ['Del / Esc', 'Excluir seleção / Desmarcar'],
+            ['Ctrl + G', 'Agrupar camadas selecionadas'],
+            ['Ctrl / Shift + Clique (Camadas)', 'Seleção múltipla de camadas'],
+            ['Ctrl + N / O / S / Shift+S', 'Novo / Abrir / Salvar / Como'],
+            ['Ctrl + E / Ctrl + Shift + I', 'Exportar PNG (A4) / Importar imagem'],
+          ],
+        },
+      ],
+    };
+    const cats = data[lang] || data.es;
+    const container = document.getElementById('shortcuts-content');
+    if (!container) return;
+    container.innerHTML = cats
+      .map(
+        (cat) => `
+      <div class="sc-cat">
+        <div class="sc-cat-title">${cat.title}</div>
+        ${cat.items
+          .map(
+            ([k, desc]) => `
+          <div class="sc-row">
+            <span class="sc-key">${k}</span>
+            <span class="sc-desc">${desc}</span>
+          </div>`
+          )
+          .join('')}
+      </div>`
+      )
+      .join('');
+  }
+
+  applyLanguage() {
+    const lang = this.settings.lang || 'en';
+    document.documentElement.lang = lang;
+    document.querySelectorAll('[data-i18n]').forEach((el) => {
+      el.textContent = t(lang, el.dataset.i18n);
+    });
+    document.querySelectorAll('[data-i18n-title]').forEach((el) => {
+      el.title = t(lang, el.dataset.i18nTitle);
+    });
+    document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
+      el.placeholder = t(lang, el.dataset.i18nPlaceholder);
+    });
+    const btnFill = document.getElementById('btn-shape-fill');
+    if (btnFill) btnFill.textContent = t(lang, this.state.shapeFilled ? 'fill_on' : 'fill_off');
+    const lblGrid = document.getElementById('lbl-grid');
+    if (lblGrid) {
+      lblGrid.textContent = t(lang, !this.state.gridEnabled ? 'grid_off' : this.state.gridType === 'hex' ? 'grid_hex' : 'grid_square');
+    }
+  }
+
+  applyOptionsToUI() {
+    const dndTab = document.getElementById('tab-dnd');
+    if (dndTab) {
+      dndTab.classList.toggle('hidden', !this.settings.showDndShapes);
+    }
+    if (!this.settings.showDndShapes && this.state.shapeCategory === 'dnd') {
+      this.state.shapeCategory = 'paint';
+      document.getElementById('shape-tabs').querySelectorAll('.tab-btn').forEach((b) =>
+        b.classList.toggle('active', b.dataset.cat === 'paint')
+      );
+    }
+    this.applyLanguage();
+    this.toolbar?.render();
+    this.renderShapesGrid();
+  }
+
+  setStatus(msg) {
+    const el = document.getElementById('status-msg');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add('visible');
+    clearTimeout(this.statusTimer);
+    this.statusTimer = setTimeout(() => el.classList.remove('visible'), 2600);
+  }
+
+  renderSwatches() {
+    const recentEl = document.getElementById('recent-swatches');
+    const paletteEl = document.getElementById('palette-swatches');
+    if (recentEl) {
+      recentEl.innerHTML = '';
+      this.state.recentColors.forEach((hex) => {
+        const btn = document.createElement('button');
+        btn.className = `swatch${this.state.color.toLowerCase() === hex.toLowerCase() ? ' active' : ''}`;
+        btn.style.background = hex;
+        btn.title = hex;
+        btn.addEventListener('click', () => {
+          this.state.color = hex;
+          document.getElementById('color-input').value = hex;
+          this.syncQuickSliders();
+          this.renderSwatches();
+        });
+        recentEl.appendChild(btn);
+      });
+    }
+
+    if (paletteEl) {
+      paletteEl.innerHTML = '';
+      this.state.palette.forEach((hex, idx) => {
+        const btn = document.createElement('button');
+        btn.className = `swatch${this.state.color.toLowerCase() === hex.toLowerCase() ? ' active' : ''}`;
+        btn.style.background = hex;
+        btn.title = `${hex}`;
+        btn.addEventListener('click', () => {
+          if (this.state.paletteDeleteMode) {
+            this.state.palette.splice(idx, 1);
+            this.savePalette();
+            this.renderSwatches();
+            return;
+          }
+          this.state.color = hex;
+          document.getElementById('color-input').value = hex;
+          this.syncQuickSliders();
+          this.renderSwatches();
+        });
+        btn.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          this.state.palette.splice(idx, 1);
+          this.savePalette();
+          this.renderSwatches();
+        });
+        paletteEl.appendChild(btn);
+      });
+    }
+  }
+
+  renderShapesGrid() {
+    const grid = document.getElementById('shapes-grid');
+    const lang = this.settings.lang || 'es';
+    const shapes = getAllShapes().filter((s) => s.category === this.state.shapeCategory);
+    if (shapes.length === 0) {
+      grid.innerHTML = `<div style="grid-column:1/-1;font-size:11px;color:#9a9a9a;padding:8px;text-align:center;">
+        ${t(lang, 'shapes_empty')}
+      </div>`;
+      return;
+    }
+    grid.innerHTML = shapes
+      .map(
+        (s) => {
+          const label = getShapeLabel(s, lang);
+          return `
+      <button class="shape-item ${this.state.shapeId === s.id ? 'active' : ''}" data-shape-id="${s.id}" title="${label}">
+        ${renderShapeSvg(s, 24)}
+        <span class="shape-item-label">${label}</span>
+      </button>`;
+        }
+      )
+      .join('');
+
+    grid.querySelectorAll('.shape-item').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.state.shapeId = btn.dataset.shapeId;
+        this.setTool('shape');
+        this.renderShapesGrid();
+        const sh = findShapeById(this.state.shapeId);
+        const label = getShapeLabel(sh, lang);
+        this.setStatus(
+          sh.isFreePolygon
+            ? (lang === 'en' ? 'Free polygon: click vertices, double-click or Enter to finish.' : lang === 'pt' ? 'Polígono livre: clique nos vértices, clique duplo ou Enter para fechar.' : 'Polígono libre: click por vértice, doble click o Enter para cerrar.')
+            : `${label} — ${t(lang, 'hint_ctrl_ratio')}`
+        );
+      });
+    });
+  }
+
+  // ==================== LAYERS & GROUPS ====================
+
+  getLayerById(id) {
+    return this.state.layers.find((l) => l.id === id) || null;
+  }
+
+  getActiveLayer() {
+    return this.getLayerById(this.state.activeLayerId) || this.state.layers[0];
+  }
+
+  getLayerDepth(layer) {
+    let depth = 0;
+    let cur = layer.parentId != null ? this.getLayerById(layer.parentId) : null;
+    while (cur && depth < 12) {
+      depth++;
+      cur = cur.parentId != null ? this.getLayerById(cur.parentId) : null;
+    }
+    return depth;
+  }
+
+  isLayerHiddenByCollapsedAncestor(layer) {
+    let cur = layer.parentId != null ? this.getLayerById(layer.parentId) : null;
+    let guard = 0;
+    while (cur && guard++ < 12) {
+      if (cur.collapsed) return true;
+      cur = cur.parentId != null ? this.getLayerById(cur.parentId) : null;
+    }
+    return false;
+  }
+
+  isLayerEffectivelyVisible(layer) {
+    if (!layer || !layer.visible) return false;
+    let cur = layer.parentId != null ? this.getLayerById(layer.parentId) : null;
+    let guard = 0;
+    while (cur && guard++ < 12) {
+      if (!cur.visible) return false;
+      cur = cur.parentId != null ? this.getLayerById(cur.parentId) : null;
+    }
+    return true;
+  }
+
+  isLayerEffectivelyLocked(layer) {
+    if (!layer) return true;
+    if (layer.locked) return true;
+    let cur = layer.parentId != null ? this.getLayerById(layer.parentId) : null;
+    let guard = 0;
+    while (cur && guard++ < 12) {
+      if (cur.locked) return true;
+      cur = cur.parentId != null ? this.getLayerById(cur.parentId) : null;
+    }
+    return false;
+  }
+
+  isDescendant(candidateId, ancestorId) {
+    if (candidateId === ancestorId) return true;
+    let cur = this.getLayerById(candidateId);
+    let guard = 0;
+    while (cur && cur.parentId != null && guard++ < 16) {
+      if (cur.parentId === ancestorId) return true;
+      cur = this.getLayerById(cur.parentId);
+    }
+    return false;
+  }
+
+  getExpandedLeafLayerIds(idSet) {
+    const out = new Set();
+    const visit = (id) => {
+      const l = this.getLayerById(id);
+      if (!l) return;
+      if (l.type === 'group') {
+        for (const child of this.state.layers) {
+          if (child.parentId === l.id) visit(child.id);
+        }
+      } else {
+        out.add(l.id);
+      }
+    };
+    for (const id of idSet) visit(id);
+    return out;
+  }
+
+  ensureActiveVectorLayer() {
+    const cur = this.getActiveLayer();
+    if (cur && cur.type === 'vector' && !this.isLayerEffectivelyLocked(cur)) return cur;
+    for (let i = this.state.layers.length - 1; i >= 0; i--) {
+      const l = this.state.layers[i];
+      if (l.type === 'vector' && !this.isLayerEffectivelyLocked(l)) {
+        this.state.activeLayerId = l.id;
+        this.state.selectedLayerIds = new Set([l.id]);
+        this.renderLayersList();
+        return l;
+      }
+    }
+    return this.addVectorLayer();
+  }
+
+  addGroupLayer(name = null) {
+    this.pushHistory();
+    const id = this.nextLayerId++;
+    const active = this.getActiveLayer();
+    const parentId = active && active.type === 'group' ? active.id : (active?.parentId ?? null);
+    const group = {
+      id,
+      type: 'group',
+      name: name || `Grupo ${id}`,
+      visible: true,
+      alpha: 1.0,
+      locked: false,
+      collapsed: false,
+      parentId,
+    };
+    this.state.layers.push(group);
+    this.state.activeLayerId = id;
+    this.state.selectedLayerIds = new Set([id]);
+    this.renderLayersList();
+    this.setStatus(`Creado ${group.name}.`);
+    return group;
+  }
+
+  groupSelectedLayers() {
+    const ids = Array.from(this.state.selectedLayerIds).filter((id) => this.getLayerById(id));
+    if (ids.length === 0) return;
+    this.pushHistory();
+    const groupId = this.nextLayerId++;
+    const first = this.getLayerById(ids[0]);
+    const group = {
+      id: groupId,
+      type: 'group',
+      name: `Grupo ${groupId}`,
+      visible: true,
+      alpha: 1.0,
+      locked: false,
+      collapsed: false,
+      parentId: first?.parentId ?? null,
+    };
+    this.state.layers.push(group);
+    for (const id of ids) {
+      const l = this.getLayerById(id);
+      if (l && !this.isDescendant(groupId, l.id)) {
+        l.parentId = groupId;
+      }
+    }
+    this.state.activeLayerId = groupId;
+    this.state.selectedLayerIds = new Set([groupId]);
+    this.renderLayersList();
+    this.requestRender(true);
+    this.setStatus(`Agrupadas ${ids.length} capa(s) en ${group.name}.`);
+  }
+
+  ungroupSelectedLayers() {
+    const ids = Array.from(this.state.selectedLayerIds).filter((id) => this.getLayerById(id));
+    if (ids.length === 0) return;
+    this.pushHistory();
+    const groupsToDelete = new Set();
+    for (const id of ids) {
+      const l = this.getLayerById(id);
+      if (!l) continue;
+      if (l.type === 'group') {
+        for (const child of this.state.layers) {
+          if (child.parentId === l.id) child.parentId = l.parentId ?? null;
+        }
+        groupsToDelete.add(l.id);
+      } else if (l.parentId != null) {
+        const parent = this.getLayerById(l.parentId);
+        l.parentId = parent ? (parent.parentId ?? null) : null;
+      }
+    }
+    if (groupsToDelete.size > 0) {
+      this.state.layers = this.state.layers.filter((l) => !groupsToDelete.has(l.id));
+    }
+    const remaining = this.state.layers[this.state.layers.length - 1];
+    if (remaining && !this.getLayerById(this.state.activeLayerId)) {
+      this.state.activeLayerId = remaining.id;
+      this.state.selectedLayerIds = new Set([remaining.id]);
+    }
+    this.renderLayersList();
+    this.requestRender(true);
+    this.setStatus('Capas sacadas del grupo.');
+  }
+
+  selectSelectedLayersOnCanvas() {
+    const leafIds = this.getExpandedLeafLayerIds(this.state.selectedLayerIds);
+    const strokeIds = new Set();
+    const imageLayerIds = new Set();
+
+    for (const id of leafIds) {
+      const layer = this.getLayerById(id);
+      if (!layer || !this.isLayerEffectivelyVisible(layer) || this.isLayerEffectivelyLocked(layer)) continue;
+      if (layer.type === 'image') {
+        imageLayerIds.add(layer.id);
+      } else if (layer.type === 'vector') {
+        for (const s of layer.strokes || []) strokeIds.add(s.id);
+      }
+    }
+
+    if (strokeIds.size === 0 && imageLayerIds.size === 0) {
+      this.setStatus('Las capas seleccionadas están vacías, ocultas o bloqueadas.');
+      return;
+    }
+
+    this.state.selection = { strokeIds, imageLayerIds, bounds: null };
+    this.recomputeSelectionBounds();
+    this.setTool('select-rect');
+    this.requestRender(true);
+    this.setStatus(`Selección multicapa activa (${leafIds.size} capa(s)).`);
+  }
+
+  addVectorLayer(name = null) {
+    this.pushHistory();
+    const id = this.nextLayerId++;
+    const active = this.getActiveLayer();
+    const parentId = active && active.type === 'group' ? active.id : (active?.parentId ?? null);
+    const layer = {
+      id,
+      type: 'vector',
+      name: name || `Capa ${id}`,
+      visible: true,
+      flags: LayerFlags.VISIBLE,
+      alpha: 1.0,
+      locked: false,
+      parentId,
+      strokes: [],
+      effects: [],
+    };
+    this.state.layers.push(layer);
+    this.state.activeLayerId = id;
+    this.state.selectedLayerIds = new Set([id]);
+    this.renderLayersList();
+    this.requestRender();
+    return layer;
+  }
+
+  hydrateImageLayer(layer) {
+    const img = new Image();
+    img.onload = () => {
+      layer._img = img;
+      this.requestRender();
+    };
+    img.src = layer.dataUrl;
+    layer._img = img;
+  }
+
+  async importImageFile(file) {
+    return new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = reader.result;
+        const img = new Image();
+        img.onload = () => {
+          this.pushHistory();
+          const id = this.nextLayerId++;
+          // Fit nicely inside current viewport (max 55% of viewport)
+          const maxPxW = this.renderer.width * 0.55;
+          const maxPxH = this.renderer.height * 0.55;
+          const ratio = Math.min(1, maxPxW / img.naturalWidth, maxPxH / img.naturalHeight);
+          const cw = img.naturalWidth * ratio * this.state.view.scale;
+          const ch = img.naturalHeight * ratio * this.state.view.scale;
+          const [cx, cy] = screenToCanvas(this.state.view, this.renderer.width / 2, this.renderer.height / 2);
+
+          const active = this.getActiveLayer();
+          const parentId = active && active.type === 'group' ? active.id : (active?.parentId ?? null);
+          const layer = {
+            id,
+            type: 'image',
+            name: file.name ? file.name.replace(/\.[^.]+$/, '') : `Imagen ${id}`,
+            visible: true,
+            alpha: 1.0,
+            locked: false,
+            parentId,
+            x: cx - cw / 2,
+            y: cy - ch / 2,
+            width: cw,
+            height: ch,
+            rotation: 0,
+            flipX: false,
+            flipY: false,
+            dataUrl,
+            _img: img,
+          };
+          this.state.layers.push(layer);
+          this.state.activeLayerId = id;
+          this.state.selectedLayerIds = new Set([id]);
+          this.state.selection = {
+            strokeIds: new Set(),
+            imageLayerIds: new Set([id]),
+            bounds: getImageLayerBounds(layer),
+          };
+          this.setTool('select-rect');
+          this.updateSelectionBar();
+          this.renderLayersList();
+          this.requestRender();
+          this.setStatus(`Imagen "${layer.name}" importada como capa separada.`);
+          resolve(layer);
+        };
+        img.src = dataUrl;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  getDisplayOrderedLayers() {
+    // Hierarchical top-to-bottom ordering: top-level items (reversed) with children indented right underneath their group
+    const out = [];
+    const byParent = new Map();
+    for (const l of this.state.layers) {
+      const pid = l.parentId != null && this.getLayerById(l.parentId) ? l.parentId : null;
+      if (!byParent.has(pid)) byParent.set(pid, []);
+      byParent.get(pid).push(l);
+    }
+    const visit = (pid, depth) => {
+      const list = byParent.get(pid) || [];
+      for (let i = list.length - 1; i >= 0; i--) {
+        const l = list[i];
+        out.push({ layer: l, depth });
+        if (l.type === 'group' && !l.collapsed) {
+          visit(l.id, depth + 1);
+        }
+      }
+    };
+    visit(null, 0);
+    return out;
+  }
+
+  renderLayersList() {
+    const list = document.getElementById('layers-list');
+    const displayRows = this.getDisplayOrderedLayers();
+    list.innerHTML = '';
+
+    displayRows.forEach(({ layer, depth }, dispIdx) => {
+      const idx = this.state.layers.indexOf(layer);
+      const isSelected = this.state.selectedLayerIds.has(layer.id);
+      const isActive = layer.id === this.state.activeLayerId;
+
+      const row = document.createElement('div');
+      row.className = `layer-row${layer.type === 'group' ? ' group-row' : ''}${isSelected ? ' multi-selected' : ''}${isActive ? ' active' : ''}`;
+      row.style.marginLeft = `${depth * 14}px`;
+      row.draggable = true;
+
+      row.addEventListener('dragstart', (e) => {
+        if (e.target.closest('input, button')) {
+          e.preventDefault();
+          return;
+        }
+        e.dataTransfer.setData('text/milliton-layer-id', String(layer.id));
+      });
+      row.addEventListener('dragover', (e) => {
+        if (e.dataTransfer.types.includes('text/milliton-layer-id')) {
+          e.preventDefault();
+          row.classList.add('drag-over');
+        }
+      });
+      row.addEventListener('dragleave', () => row.classList.remove('drag-over'));
+      row.addEventListener('drop', (e) => {
+        row.classList.remove('drag-over');
+        const draggedId = parseInt(e.dataTransfer.getData('text/milliton-layer-id'), 10);
+        if (!draggedId || draggedId === layer.id || this.isDescendant(layer.id, draggedId)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const dragged = this.getLayerById(draggedId);
+        if (!dragged) return;
+        this.pushHistory();
+        if (layer.type === 'group') {
+          dragged.parentId = layer.id;
+          layer.collapsed = false;
+        } else {
+          dragged.parentId = layer.parentId ?? null;
+          const fromIdx = this.state.layers.indexOf(dragged);
+          const toIdx = this.state.layers.indexOf(layer);
+          if (fromIdx >= 0 && toIdx >= 0) {
+            this.state.layers.splice(fromIdx, 1);
+            this.state.layers.splice(toIdx, 0, dragged);
+          }
+        }
+        this.renderLayersList();
+        this.requestRender(true);
+      });
+
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('button') || e.target.closest('input')) return;
+        if (e.ctrlKey || e.metaKey) {
+          if (this.state.selectedLayerIds.has(layer.id) && this.state.selectedLayerIds.size > 1) {
+            this.state.selectedLayerIds.delete(layer.id);
+          } else {
+            this.state.selectedLayerIds.add(layer.id);
+            this.state.activeLayerId = layer.id;
+          }
+        } else if (e.shiftKey) {
+          const anchorIdx = displayRows.findIndex((r) => r.layer.id === this.state.activeLayerId);
+          if (anchorIdx >= 0) {
+            const a = Math.min(anchorIdx, dispIdx);
+            const b = Math.max(anchorIdx, dispIdx);
+            for (let i = a; i <= b; i++) this.state.selectedLayerIds.add(displayRows[i].layer.id);
+          } else {
+            this.state.selectedLayerIds = new Set([layer.id]);
+          }
+          this.state.activeLayerId = layer.id;
+        } else {
+          this.state.activeLayerId = layer.id;
+          this.state.selectedLayerIds = new Set([layer.id]);
+          if (layer.type === 'image') {
+            this.state.selection = {
+              strokeIds: new Set(),
+              imageLayerIds: new Set([layer.id]),
+              bounds: getImageLayerBounds(layer),
+            };
+            this.updateSelectionBar();
+          }
+        }
+        this.renderLayersList();
+        this.requestRender();
+      });
+
+      const top = document.createElement('div');
+      top.className = 'layer-top';
+
+      if (layer.type === 'group') {
+        const chevBtn = document.createElement('button');
+        chevBtn.className = 'icon-btn';
+        chevBtn.innerHTML = layer.collapsed ? SVG_ICONS.chevRight : SVG_ICONS.chevDown;
+        chevBtn.title = layer.collapsed ? 'Expandir grupo' : 'Contraer grupo';
+        chevBtn.addEventListener('click', () => {
+          layer.collapsed = !layer.collapsed;
+          this.renderLayersList();
+        });
+        top.append(chevBtn);
+      }
+
+      const eyeBtn = document.createElement('button');
+      eyeBtn.className = `icon-btn ${layer.visible ? 'active-flag' : ''}`;
+      eyeBtn.innerHTML = layer.visible ? SVG_ICONS.eyeOn : SVG_ICONS.eyeOff;
+      eyeBtn.title = 'Mostrar / Ocultar';
+      eyeBtn.addEventListener('click', () => {
+        layer.visible = !layer.visible;
+        layer.flags = layer.visible ? LayerFlags.VISIBLE : 0;
+        this.renderLayersList();
+        this.requestRender(true);
+      });
+
+      const badge = document.createElement('span');
+      badge.className = 'layer-tag';
+      if (layer.type === 'group') {
+        badge.innerHTML = SVG_ICONS.folder;
+        badge.style.border = 'none';
+      } else {
+        badge.textContent = layer.type === 'image' ? 'IMG' : 'VEC';
+      }
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'layer-name';
+      nameEl.textContent = layer.name;
+      nameEl.title = 'Doble click para renombrar · Ctrl/Shift+Click para selección múltiple';
+      nameEl.addEventListener('dblclick', () => {
+        const next = prompt('Nuevo nombre:', layer.name);
+        if (next && next.trim()) {
+          layer.name = next.trim();
+          this.renderLayersList();
+        }
+      });
+
+      const lockBtn = document.createElement('button');
+      lockBtn.className = `icon-btn ${layer.locked ? 'active-flag' : ''}`;
+      lockBtn.innerHTML = layer.locked ? SVG_ICONS.lockOn : SVG_ICONS.lockOff;
+      lockBtn.title = 'Bloquear / Desbloquear';
+      lockBtn.addEventListener('click', () => {
+        layer.locked = !layer.locked;
+        this.renderLayersList();
+      });
+
+      const upBtn = document.createElement('button');
+      upBtn.className = 'icon-btn';
+      upBtn.innerHTML = SVG_ICONS.up;
+      upBtn.title = 'Subir';
+      upBtn.disabled = idx === this.state.layers.length - 1;
+      upBtn.addEventListener('click', () => {
+        if (idx < this.state.layers.length - 1) {
+          this.pushHistory();
+          [this.state.layers[idx], this.state.layers[idx + 1]] = [this.state.layers[idx + 1], this.state.layers[idx]];
+          this.renderLayersList();
+          this.requestRender(true);
+        }
+      });
+
+      const downBtn = document.createElement('button');
+      downBtn.className = 'icon-btn';
+      downBtn.innerHTML = SVG_ICONS.down;
+      downBtn.title = 'Bajar';
+      downBtn.disabled = idx === 0;
+      downBtn.addEventListener('click', () => {
+        if (idx > 0) {
+          this.pushHistory();
+          [this.state.layers[idx], this.state.layers[idx - 1]] = [this.state.layers[idx - 1], this.state.layers[idx]];
+          this.renderLayersList();
+          this.requestRender(true);
+        }
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.className = 'icon-btn danger';
+      delBtn.innerHTML = SVG_ICONS.close;
+      delBtn.title = 'Eliminar';
+      delBtn.addEventListener('click', () => {
+        const nonGroups = this.state.layers.filter((x) => x.type !== 'group');
+        if (layer.type !== 'group' && nonGroups.length <= 1) {
+          alert('Debe existir al menos una capa.');
+          return;
+        }
+        this.pushHistory();
+        if (layer.type === 'group') {
+          for (const child of this.state.layers) {
+            if (child.parentId === layer.id) child.parentId = layer.parentId ?? null;
+          }
+        }
+        this.state.layers.splice(idx, 1);
+        this.state.selectedLayerIds.delete(layer.id);
+        if (this.state.activeLayerId === layer.id) {
+          const next = this.state.layers[Math.max(0, idx - 1)];
+          this.state.activeLayerId = next ? next.id : 1;
+          if (next) this.state.selectedLayerIds.add(next.id);
+        }
+        if (this.state.selection?.imageLayerIds?.has(layer.id)) {
+          this.state.selection.imageLayerIds.delete(layer.id);
+          this.recomputeSelectionBounds();
+        }
+        this.renderLayersList();
+        this.requestRender(true);
+      });
+
+      top.append(eyeBtn, badge, nameEl, lockBtn, upBtn, downBtn, delBtn);
+
+      const bottom = document.createElement('div');
+      bottom.className = 'layer-bottom';
+      const opLabel = document.createElement('span');
+      opLabel.className = 'layer-op-val';
+      opLabel.textContent = `${Math.round((layer.alpha ?? 1) * 100)}%`;
+
+      const opSlider = document.createElement('input');
+      opSlider.type = 'range';
+      opSlider.min = '0';
+      opSlider.max = '100';
+      opSlider.value = String(Math.round((layer.alpha ?? 1) * 100));
+      opSlider.draggable = false;
+      opSlider.addEventListener('pointerdown', (e) => {
+        row.draggable = false;
+        e.stopPropagation();
+        const restore = () => {
+          row.draggable = true;
+          window.removeEventListener('pointerup', restore);
+          window.removeEventListener('pointercancel', restore);
+        };
+        window.addEventListener('pointerup', restore);
+        window.addEventListener('pointercancel', restore);
+      });
+      opSlider.addEventListener('dragstart', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      opSlider.addEventListener('input', () => {
+        layer.alpha = parseInt(opSlider.value, 10) / 100;
+        opLabel.textContent = `${opSlider.value}%`;
+        this.requestRender(true);
+      });
+
+      bottom.append(opLabel, opSlider);
+      row.append(top, bottom);
+      list.appendChild(row);
+    });
+  }
+
+  // ==================== VIEWPORT CONTROLS ====================
+
+  cycleGrid() {
+    const lbl = document.getElementById('lbl-grid');
+    const lang = this.settings.lang || 'es';
+    if (!this.state.gridEnabled) {
+      this.state.gridEnabled = true;
+      this.state.gridType = 'square';
+      if (lbl) lbl.textContent = t(lang, 'grid_square');
+    } else if (this.state.gridType === 'square') {
+      this.state.gridType = 'hex';
+      if (lbl) lbl.textContent = t(lang, 'grid_hex');
+    } else {
+      this.state.gridEnabled = false;
+      if (lbl) lbl.textContent = t(lang, 'grid_off');
+    }
+    this.requestRender(true);
+  }
+
+  resetView() {
+    this.state.view.scale = MILTON_DEFAULT_SCALE;
+    this.state.view.panCenter = [0, 0];
+    this.state.view.angle = 0;
+    this.updateViewStatus();
+    this.requestRender();
+  }
+
+  zoomAtScreenPoint(sx, sy, factor) {
+    const view = this.state.view;
+    const [beforeX, beforeY] = screenToCanvas(view, sx, sy);
+    const nextScale = Math.max(8, Math.min(1 << 22, view.scale * factor));
+    view.scale = nextScale;
+    const [afterX, afterY] = screenToCanvas(view, sx, sy);
+    view.panCenter[0] += beforeX - afterX;
+    view.panCenter[1] += beforeY - afterY;
+    this.updateViewStatus();
+    this.requestRender();
+  }
+
+  updateViewStatus() {
+    const pct = Math.round((MILTON_DEFAULT_SCALE / this.state.view.scale) * 100);
+    let deg = Math.round(((this.state.view.angle * 180) / Math.PI) % 360);
+    if (deg < 0) deg += 360;
+    if (deg === 360) deg = 0;
+    document.getElementById('status-zoom').textContent = `${pct}%`;
+    const rotBtn = document.getElementById('btn-canvas-rot-reset');
+    if (rotBtn) rotBtn.textContent = `${deg}°`;
+  }
+
+  // ==================== CANVAS POINTER INTERACTIONS ====================
+
+  getScreenPos(e) {
+    const rect = this.canvasEl.getBoundingClientRect();
+    return [e.clientX - rect.left, e.clientY - rect.top];
+  }
+
+  bindCanvasEvents() {
+    this.canvasEl.addEventListener('pointerdown', (e) => this.onPointerDown(e));
+    this.canvasEl.addEventListener('pointermove', (e) => this.onPointerMove(e));
+    window.addEventListener('pointerup', (e) => this.onPointerUp(e));
+    window.addEventListener('pointercancel', (e) => this.onPointerUp(e));
+    this.canvasEl.addEventListener('dblclick', () => {
+      if (this.state.tool === 'shape' && findShapeById(this.state.shapeId).isFreePolygon) {
+        this.finishFreePolygon();
+      }
+    });
+    this.canvasEl.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    this.canvasEl.addEventListener(
+      'wheel',
+      (e) => {
+        e.preventDefault();
+        const [sx, sy] = this.getScreenPos(e);
+        if (this.pointerMode === 'shape' && this.dragOriginCanvas) {
+          // Rotate active shape live while dragging it!
+          const step = e.deltaY > 0 ? 15 : -15;
+          let next = Math.round(this.state.shapeAngleDeg + step) % 360;
+          if (next < 0) next += 360;
+          this.state.shapeAngleDeg = next;
+          const inp = document.getElementById('shape-angle');
+          if (inp) inp.value = String(next);
+          if (this.state.hoverCanvasPos) {
+            this.updateShapePreview(this.state.hoverCanvasPos[0], this.state.hoverCanvasPos[1], e.ctrlKey || e.shiftKey);
+          }
+          return;
+        }
+        if (e.altKey) {
+          this.state.view.angle += (e.deltaY > 0 ? 1 : -1) * (Math.PI / 36);
+          this.updateViewStatus();
+          this.requestRender(true);
+        } else {
+          const factor = e.deltaY > 0 ? 1.14 : 1 / 1.14;
+          this.zoomAtScreenPoint(sx, sy, factor);
+        }
+      },
+      { passive: false }
+    );
+  }
+
+  makeBrush(isEraser = false) {
+    const rgb = hexToRgb01(this.state.color);
+    const sz = isEraser ? this.state.eraserSize : this.state.brushSize;
+    const a = isEraser ? 1.0 : this.state.opacity;
+    return {
+      radius: Math.max(1, Math.round(sz * this.state.view.scale)),
+      // Premultiplied RGBA to match original Milton .mlt specification
+      color: [rgb[0] * a, rgb[1] * a, rgb[2] * a, a],
+      alpha: a,
+      pressureOpacityMin: 0.0,
+      hardness: 10.0,
+    };
+  }
+
+  onPointerDown(e) {
+    const [sx, sy] = this.getScreenPos(e);
+    const [cx, cy] = screenToCanvas(this.state.view, sx, sy);
+    try { this.canvasEl.setPointerCapture(e.pointerId); } catch {}
+
+    // Two-finger pinch-to-zoom & pan on touchscreens
+    if (e.pointerType === 'touch') {
+      this.activeTouches.set(e.pointerId, [sx, sy]);
+      if (this.activeTouches.size === 2) {
+        // Cancel any in-progress single-finger draw/marquee
+        this.state.workingStroke = null;
+        this.state.previewStrokes = [];
+        this.state.marquee = null;
+        const pts = Array.from(this.activeTouches.values());
+        this.pointerMode = 'pinch';
+        this.pinchCtx = {
+          startDist: Math.max(10, Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1])),
+          startMid: [(pts[0][0] + pts[1][0]) / 2, (pts[0][1] + pts[1][1]) / 2],
+          startScale: this.state.view.scale,
+          startPan: [...this.state.view.panCenter],
+        };
+        this.requestRender(false);
+        return;
+      }
+      if (this.activeTouches.size > 2) return;
+    }
+
+    // Middle mouse or Space or Pan tool -> Pan
+    if (e.button === 1 || this.isSpaceDown || this.state.tool === 'pan') {
+      this.pointerMode = 'pan';
+      this.dragOriginScreen = [sx, sy];
+      this.panStartCenter = [...this.state.view.panCenter];
+      this.canvasEl.style.cursor = 'grabbing';
+      return;
+    }
+
+    // Alt + Drag -> Rotate Canvas (Milton Action_TRANSFORM)
+    if (e.altKey) {
+      this.pointerMode = 'rotate';
+      this.dragOriginScreen = [sx, sy];
+      this.rotateStartAngle = this.state.view.angle;
+      return;
+    }
+
+    // Ctrl + Drag (when in brush/eraser) -> Milton Action_DRAG_ZOOM
+    if (e.ctrlKey && (this.state.tool === 'brush' || this.state.tool === 'eraser')) {
+      this.pointerMode = 'drag-zoom';
+      this.dragOriginScreen = [sx, sy];
+      this.dragZoomStartScale = this.state.view.scale;
+      return;
+    }
+
+    // Ignore clicks while Shift-resizing brush
+    if (this.isShiftBrushSizing) return;
+
+    if (e.button !== 0) return;
+
+    // Bucket fill (F)
+    if (this.state.tool === 'bucket') {
+      this.bucketFillAt(sx, sy);
+      return;
+    }
+
+    // Eyedropper
+    if (this.state.tool === 'eyedropper') {
+      const px = Math.floor(sx * this.renderer.dpr);
+      const py = Math.floor(sy * this.renderer.dpr);
+      const data = this.renderer.ctx.getImageData(px, py, 1, 1).data;
+      const hex = rgb01ToHex([data[0] / 255, data[1] / 255, data[2] / 255]);
+      this.state.color = hex;
+      document.getElementById('color-input').value = hex;
+      this.pushRecentColor(hex);
+      this.setTool('brush');
+      this.setStatus(`Color tomado: ${hex}`);
+      return;
+    }
+
+    // Check Ruler / Symmetry guide handles before drawing
+    if (this.state.ruler.active) {
+      const [rsx, rsy] = canvasToScreen(this.state.view, this.state.ruler.cx, this.state.ruler.cy);
+      const sa = this.state.ruler.angle - this.state.view.angle;
+      const rotX = rsx + Math.cos(sa) * 110;
+      const rotY = rsy + Math.sin(sa) * 110;
+      if (Math.hypot(sx - rsx, sy - rsy) <= 13) {
+        this.pointerMode = 'ruler-move';
+        return;
+      }
+      if (Math.hypot(sx - rotX, sy - rotY) <= 13) {
+        this.pointerMode = 'ruler-rotate';
+        return;
+      }
+    }
+    if (this.state.symmetry.active) {
+      const [ssx, ssy] = canvasToScreen(this.state.view, this.state.symmetry.cx, this.state.symmetry.cy);
+      if (Math.hypot(sx - ssx, sy - ssy) <= 13) {
+        this.pointerMode = 'sym-move';
+        return;
+      }
+    }
+
+    // Brush / Eraser / Ruler / Symmetry drawing
+    if (
+      this.state.tool === 'brush' ||
+      this.state.tool === 'eraser' ||
+      this.state.tool === 'ruler' ||
+      this.state.tool === 'symmetry'
+    ) {
+      const layer = this.ensureActiveVectorLayer();
+      const isEraser = this.state.tool === 'eraser';
+      const pressure = this.state.usePressure && e.pointerType === 'pen' ? Math.max(0.1, e.pressure || 0.5) : 1.0;
+      this.pointerMode = 'draw';
+      const startPt = this.state.ruler.active ? this.projectOntoRuler(cx, cy, true) : [cx, cy];
+      this.smoothPos = [...startPt];
+      this.state.workingStroke = {
+        id: this.nextStrokeId++,
+        brush: this.makeBrush(isEraser),
+        flags: isEraser ? StrokeFlag.ERASER : 0,
+        points: [startPt],
+        pressures: [pressure],
+        layerId: layer.id,
+      };
+      this.updateSymmetryPreview();
+      this.requestRender(false);
+      return;
+    }
+
+    // Allow grabbing active selection handles (rotate, scale, distort, move) even while in shape/battlegrid tools!
+    if (
+      this.state.selection &&
+      this.state.selection.bounds &&
+      (this.state.tool === 'select-rect' ||
+        this.state.tool === 'select-lasso' ||
+        this.state.tool === 'select-crop' ||
+        this.state.tool === 'shape' ||
+        this.state.tool === 'battlegrid')
+    ) {
+      if (this.state.selection.distortQuad) {
+        const dHandles = this.renderer.getDistortHandlesScreen(this.state.view, this.state.selection.distortQuad);
+        const hitD = dHandles.find((h) => Math.hypot(h.sx - sx, h.sy - sy) <= 11);
+        if (hitD) {
+          this.beginDistortCorner(hitD.index, cx, cy);
+          return;
+        }
+        if (pointInPolygon(cx, cy, this.state.selection.distortQuad)) {
+          this.beginTransform('move', cx, cy);
+          return;
+        }
+      } else {
+        const handles = this.renderer.getSelectionHandlesScreen(this.state.view, this.state.selection.bounds);
+        const hitHandle = handles.find((h) => Math.hypot(h.sx - sx, h.sy - sy) <= 11);
+        if (hitHandle) {
+          // Shift + corner handle -> Photoshop Free Distort!
+          const cornerMap = { nw: 0, ne: 1, se: 2, sw: 3 };
+          if (e.shiftKey && cornerMap[hitHandle.id] !== undefined && this.state.selection.strokeIds.size > 0) {
+            this.enterDistortMode();
+            this.beginDistortCorner(cornerMap[hitHandle.id], cx, cy);
+            return;
+          }
+          this.beginTransform(hitHandle.id, cx, cy);
+          return;
+        }
+        const b = this.state.selection.bounds;
+        if (cx >= b.minX && cx <= b.maxX && cy >= b.minY && cy <= b.maxY) {
+          this.beginTransform('move', cx, cy);
+          return;
+        }
+      }
+      // Clicked outside active selection while in shape/battlegrid -> deselect and start new shape
+      if (this.state.tool === 'shape' || this.state.tool === 'battlegrid') {
+        this.state.selection = null;
+        this.updateSelectionBar();
+        this.requestRender(true);
+      }
+    }
+
+    // Battle Grid tool (drag corner-to-corner)
+    if (this.state.tool === 'battlegrid') {
+      this.pointerMode = 'battlegrid';
+      this.dragOriginCanvas = [cx, cy];
+      this.state.previewStrokes = [];
+      return;
+    }
+
+    // Shapes
+    if (this.state.tool === 'shape') {
+      const shape = findShapeById(this.state.shapeId);
+      if (shape.isFreePolygon) {
+        if (this.state.freePolyPoints.length >= 3) {
+          const [fx, fy] = canvasToScreen(this.state.view, this.state.freePolyPoints[0][0], this.state.freePolyPoints[0][1]);
+          if (Math.hypot(sx - fx, sy - fy) < 12) {
+            this.state.freePolyPoints.push([...this.state.freePolyPoints[0]]);
+            this.finishFreePolygon();
+            return;
+          }
+        }
+        this.state.freePolyPoints.push([cx, cy]);
+        this.requestRender();
+        return;
+      }
+      this.pointerMode = 'shape';
+      this.dragOriginCanvas = [cx, cy];
+      this.state.previewStrokes = [];
+      return;
+    }
+
+    // Selection tools (Rect, Lasso, or Paint-style Crop)
+    if (this.state.tool === 'select-rect' || this.state.tool === 'select-lasso' || this.state.tool === 'select-crop') {
+      // 1. Check if clicking a transform handle on existing selection
+      if (this.state.selection && this.state.selection.bounds) {
+        const handles = this.renderer.getSelectionHandlesScreen(this.state.view, this.state.selection.bounds);
+        const hitHandle = handles.find((h) => Math.hypot(h.sx - sx, h.sy - sy) <= 9);
+        if (hitHandle) {
+          this.beginTransform(hitHandle.id, cx, cy);
+          return;
+        }
+        // 2. Check if clicking inside selection bounding box -> Move
+        const b = this.state.selection.bounds;
+        if (cx >= b.minX && cx <= b.maxX && cy >= b.minY && cy <= b.maxY) {
+          this.beginTransform('move', cx, cy);
+          return;
+        }
+      }
+
+      // 3. Start new marquee, lasso, or crop-rect
+      this.pointerMode = 'marquee';
+      this.dragOriginCanvas = [cx, cy];
+      if (this.state.tool === 'select-lasso') {
+        this.state.marquee = { type: 'lasso', points: [[cx, cy]] };
+      } else {
+        this.state.marquee = {
+          type: 'rect',
+          crop: this.state.tool === 'select-crop',
+          x0: cx,
+          y0: cy,
+          x1: cx,
+          y1: cy,
+        };
+      }
+      this.requestRender(false);
+    }
+  }
+
+  onPointerMove(e) {
+    const [sx, sy] = this.getScreenPos(e);
+    if (e.pointerType === 'touch' && this.activeTouches.has(e.pointerId)) {
+      this.activeTouches.set(e.pointerId, [sx, sy]);
+      if (this.pointerMode === 'pinch' && this.activeTouches.size === 2 && this.pinchCtx) {
+        const pts = Array.from(this.activeTouches.values());
+        const dist = Math.max(10, Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]));
+        const mid = [(pts[0][0] + pts[1][0]) / 2, (pts[0][1] + pts[1][1]) / 2];
+        const ratio = this.pinchCtx.startDist / dist;
+        this.state.view.scale = Math.max(8, Math.min(1 << 22, this.pinchCtx.startScale * ratio));
+        const dx = mid[0] - this.pinchCtx.startMid[0];
+        const dy = mid[1] - this.pinchCtx.startMid[1];
+        const cosA = Math.cos(this.state.view.angle);
+        const sinA = Math.sin(this.state.view.angle);
+        this.state.view.panCenter[0] = this.pinchCtx.startPan[0] - (dx * cosA - dy * sinA) * this.state.view.scale;
+        this.state.view.panCenter[1] = this.pinchCtx.startPan[1] - (dy * cosA + dx * sinA) * this.state.view.scale;
+        this.updateViewStatus();
+        this.requestRender(true);
+        return;
+      }
+    }
+    const [cx, cy] = screenToCanvas(this.state.view, sx, sy);
+    this.state.cursorScreenPos = [sx, sy];
+    this.state.hoverCanvasPos = [cx, cy];
+    document.getElementById('status-coords').textContent = `${Math.round(cx / MILTON_DEFAULT_SCALE)}, ${Math.round(cy / MILTON_DEFAULT_SCALE)}`;
+
+    // Milton Shift + mouse move: resize brush/eraser smoothly at cursor
+    if (this.isShiftBrushSizing) {
+      const dx = sx - this.shiftSizeOriginX;
+      const nextSize = Math.max(1, Math.min(150, Math.round(this.shiftSizeStart + dx * 0.35)));
+      if (this.state.tool === 'eraser') this.state.eraserSize = nextSize;
+      else this.state.brushSize = nextSize;
+      this.syncQuickSliders();
+      this.requestRender(false);
+      return;
+    }
+
+    if (this.pointerMode === 'drag-zoom') {
+      const dx = sx - this.dragOriginScreen[0];
+      const dy = this.dragOriginScreen[1] - sy;
+      const delta = (dx + dy) * 0.008;
+      const targetScale = Math.max(8, Math.min(1 << 22, this.dragZoomStartScale * Math.exp(-delta)));
+      const factor = targetScale / this.state.view.scale;
+      this.zoomAtScreenPoint(this.dragOriginScreen[0], this.dragOriginScreen[1], factor);
+      return;
+    }
+
+    if (this.pointerMode === 'pan') {
+      const dx = sx - this.dragOriginScreen[0];
+      const dy = sy - this.dragOriginScreen[1];
+      const cosA = Math.cos(this.state.view.angle);
+      const sinA = Math.sin(this.state.view.angle);
+      this.state.view.panCenter[0] = this.panStartCenter[0] - (dx * cosA - dy * sinA) * this.state.view.scale;
+      this.state.view.panCenter[1] = this.panStartCenter[1] - (dy * cosA + dx * sinA) * this.state.view.scale;
+      this.requestRender();
+      return;
+    }
+
+    if (this.pointerMode === 'rotate') {
+      const dx = sx - this.dragOriginScreen[0];
+      this.state.view.angle = this.rotateStartAngle + dx * 0.008;
+      this.updateViewStatus();
+      this.requestRender();
+      return;
+    }
+
+    if (this.pointerMode === 'ruler-move') {
+      this.state.ruler.cx = cx;
+      this.state.ruler.cy = cy;
+      this.requestRender(false);
+      return;
+    }
+    if (this.pointerMode === 'ruler-rotate') {
+      let ang = Math.atan2(cy - this.state.ruler.cy, cx - this.state.ruler.cx);
+      if (e.ctrlKey) ang = Math.round(ang / (Math.PI / 12)) * (Math.PI / 12);
+      this.state.ruler.angle = ang;
+      this.requestRender(false);
+      return;
+    }
+    if (this.pointerMode === 'sym-move') {
+      this.state.symmetry.cx = cx;
+      this.state.symmetry.cy = cy;
+      this.requestRender(false);
+      return;
+    }
+
+    if (this.pointerMode === 'draw' && this.state.workingStroke) {
+      let px = cx, py = cy;
+      if (this.state.ruler.active) {
+        [px, py] = this.projectOntoRuler(cx, cy, false);
+      } else if (this.state.useSmoothing && this.smoothPos) {
+        const k = 0.45;
+        px = this.smoothPos[0] + (cx - this.smoothPos[0]) * k;
+        py = this.smoothPos[1] + (cy - this.smoothPos[1]) * k;
+        this.smoothPos = [px, py];
+      }
+      const pts = this.state.workingStroke.points;
+      const last = pts[pts.length - 1];
+      const minStep = this.state.view.scale * 1.5;
+      if (Math.hypot(px - last[0], py - last[1]) >= minStep) {
+        const pressure = this.state.usePressure && e.pointerType === 'pen' ? Math.max(0.1, e.pressure || 0.5) : 1.0;
+        pts.push([px, py]);
+        this.state.workingStroke.pressures.push(pressure);
+        this.updateSymmetryPreview();
+      }
+      this.requestRender(false);
+      return;
+    }
+
+    if (this.pointerMode === 'battlegrid' && this.dragOriginCanvas) {
+      const cellPx =
+        this.state.battleGridCellUnit === 'cm'
+          ? this.state.battleGridCellSize * (96 / 2.54)
+          : this.state.battleGridCellSize;
+      const cellCanvas = Math.max(4, cellPx) * this.state.view.scale;
+      const paths = generateBattleGridPaths(
+        this.state.battleGridType,
+        this.dragOriginCanvas[0],
+        this.dragOriginCanvas[1],
+        cx,
+        cy,
+        cellCanvas,
+        e.ctrlKey || e.shiftKey
+      );
+      const brush = this.makeBrush(false);
+      const layer = this.ensureActiveVectorLayer();
+      this.state.previewStrokes = paths.map((pts) => ({
+        id: -1,
+        brush,
+        flags: 0,
+        points: pts,
+        pressures: pts.map(() => 1.0),
+        layerId: layer.id,
+      }));
+      this.requestRender(false);
+      return;
+    }
+
+    if (this.pointerMode === 'shape' && this.dragOriginCanvas) {
+      this.updateShapePreview(cx, cy, e.ctrlKey || this.state.mobLockShapeRatio);
+      return;
+    }
+
+    if (this.pointerMode === 'marquee' && this.state.marquee) {
+      if (this.state.marquee.type === 'lasso') {
+        this.state.marquee.points.push([cx, cy]);
+      } else {
+        this.state.marquee.x1 = cx;
+        this.state.marquee.y1 = cy;
+      }
+      this.requestRender(false);
+      return;
+    }
+
+    if (this.pointerMode === 'distort' && this.distortCtx) {
+      this.applyDistortCornerMove(cx, cy);
+      this.requestRender(true);
+      return;
+    }
+
+    if (this.pointerMode === 'transform' && this.transformCtx) {
+      // Ctrl (or mobile Proporción toggle) locks aspect ratio; Shift on corners is reserved for Free Distort
+      const lockAspect = e.ctrlKey || this.state.mobLockSelRatio;
+      this.applyTransformMove(cx, cy, lockAspect);
+      this.requestRender(true);
+      return;
+    }
+
+    // Just update brush cursor or free polygon hover (fast cached blit, no scene redraw!)
+    if (this.state.tool === 'brush' || this.state.tool === 'eraser' || this.state.freePolyPoints.length > 0) {
+      this.requestRender(false);
+    }
+  }
+
+  onPointerUp(e) {
+    if (e && e.pointerType === 'touch') {
+      this.activeTouches.delete(e.pointerId);
+      if (this.pointerMode === 'pinch') {
+        if (this.activeTouches.size < 2) {
+          this.pointerMode = null;
+          this.pinchCtx = null;
+        }
+        return;
+      }
+    }
+    if (!this.pointerMode) return;
+    const mode = this.pointerMode;
+    this.pointerMode = null;
+
+    if (mode === 'pan') {
+      this.canvasEl.style.cursor = this.state.tool === 'pan' ? 'grab' : 'crosshair';
+      return;
+    }
+
+    if (mode === 'draw' && this.state.workingStroke) {
+      const layer = this.ensureActiveVectorLayer();
+      this.pushHistory();
+      const s = this.state.workingStroke;
+      s._bounds = getStrokeBounds(s);
+      layer.strokes.push(s);
+      // Commit any mirrored symmetry strokes alongside the main stroke
+      if (this.state.symmetry.active && this.state.previewStrokes.length > 0) {
+        for (const ms of this.state.previewStrokes) {
+          const clone = { ...ms, id: this.nextStrokeId++, layerId: layer.id };
+          clone._bounds = getStrokeBounds(clone);
+          layer.strokes.push(clone);
+        }
+        this.state.previewStrokes = [];
+      }
+      if ((s.flags & StrokeFlag.ERASER) === 0) this.pushRecentColor(this.state.color);
+      this.state.workingStroke = null;
+      this.requestRender(true);
+      return;
+    }
+
+    if (mode === 'shape' || mode === 'battlegrid') {
+      if (this.state.previewStrokes.length > 0) {
+        const layer = this.ensureActiveVectorLayer();
+        this.pushHistory();
+        const createdIds = new Set();
+        for (const ps of this.state.previewStrokes) {
+          const stroke = {
+            ...ps,
+            id: this.nextStrokeId++,
+            layerId: layer.id,
+          };
+          stroke._bounds = getStrokeBounds(stroke);
+          layer.strokes.push(stroke);
+          createdIds.add(stroke.id);
+        }
+        this.pushRecentColor(this.state.color);
+        // Auto-select newly created shape/grid so user can immediately move, scale, rotate, or distort it!
+        this.state.selection = { strokeIds: createdIds, imageLayerIds: new Set(), bounds: null };
+        this.recomputeSelectionBounds();
+      }
+      this.state.previewStrokes = [];
+      this.dragOriginCanvas = null;
+      this.requestRender(true);
+      return;
+    }
+
+    if (mode === 'marquee' && this.state.marquee) {
+      if (this.state.marquee.crop) {
+        this.finalizeCropSelection(this.state.marquee);
+      } else {
+        this.finalizeMarqueeSelection(this.state.marquee, e.shiftKey);
+      }
+      this.state.marquee = null;
+      this.requestRender(true);
+      return;
+    }
+
+    if (mode === 'transform') {
+      this.transformCtx = null;
+      this.recomputeSelectionBounds();
+      this.requestRender(true);
+    }
+    if (mode === 'distort') {
+      this.distortCtx = null;
+      this.recomputeSelectionBounds();
+      this.requestRender(true);
+    }
+  }
+
+  projectOntoRuler(cx, cy, isStart) {
+    const r = this.state.ruler;
+    const dx = Math.cos(r.angle);
+    const dy = Math.sin(r.angle);
+    if (isStart) {
+      // Lock offset parallel to the ruler so you can draw parallel ruled lines anywhere OR right on the ruler
+      const nx = -dy;
+      const ny = dx;
+      const dist = (cx - r.cx) * nx + (cy - r.cy) * ny;
+      // Snap directly onto the ruler line if clicked within 18px of it
+      this._rulerOffset = Math.abs(dist) < this.state.view.scale * 18 ? 0 : dist;
+    }
+    const off = this._rulerOffset || 0;
+    const tProj = (cx - r.cx) * dx + (cy - r.cy) * dy;
+    return [r.cx + dx * tProj - dy * off, r.cy + dy * tProj + dx * off];
+  }
+
+  updateSymmetryPreview() {
+    if (!this.state.symmetry.active || !this.state.workingStroke) {
+      if (this.pointerMode === 'draw') this.state.previewStrokes = [];
+      return;
+    }
+    const sym = this.state.symmetry;
+    const base = this.state.workingStroke;
+    const cx = sym.cx;
+    const cy = sym.cy;
+    const makeMirrored = (mapPt) => ({
+      id: -1,
+      brush: { ...base.brush, color: [...base.brush.color] },
+      flags: base.flags,
+      points: base.points.map(([x, y]) => mapPt(x, y)),
+      pressures: base.pressures ? [...base.pressures] : undefined,
+      layerId: base.layerId,
+    });
+
+    const out = [];
+    if (sym.mode === 'vertical') {
+      out.push(makeMirrored((x, y) => [cx * 2 - x, y]));
+    } else if (sym.mode === 'horizontal') {
+      out.push(makeMirrored((x, y) => [x, cy * 2 - y]));
+    } else if (sym.mode === 'quad') {
+      out.push(makeMirrored((x, y) => [cx * 2 - x, y]));
+      out.push(makeMirrored((x, y) => [x, cy * 2 - y]));
+      out.push(makeMirrored((x, y) => [cx * 2 - x, cy * 2 - y]));
+    } else if (sym.mode === 'radial6' || sym.mode === 'radial8') {
+      const n = sym.mode === 'radial8' ? 8 : 6;
+      for (let k = 1; k < n; k++) {
+        const ang = (k * Math.PI * 2) / n;
+        const cos = Math.cos(ang), sin = Math.sin(ang);
+        out.push(makeMirrored((x, y) => {
+          const rx = x - cx, ry = y - cy;
+          return [cx + rx * cos - ry * sin, cy + rx * sin + ry * cos];
+        }));
+      }
+    }
+    this.state.previewStrokes = out;
+  }
+
+  updateShapePreview(cx, cy, constrain) {
+    const shape = findShapeById(this.state.shapeId);
+    let paths = generateShapePaths(shape, this.dragOriginCanvas[0], this.dragOriginCanvas[1], cx, cy, constrain);
+
+    // Apply shape rotation (shapeAngleDeg) + canvas orientation alignment around shape center
+    const rad = ((this.state.shapeAngleDeg || 0) * Math.PI) / 180;
+    if (Math.abs(rad) > 1e-4 && paths.length > 0) {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const poly of paths) {
+        for (const [px, py] of poly) {
+          if (px < minX) minX = px;
+          if (py < minY) minY = py;
+          if (px > maxX) maxX = px;
+          if (py > maxY) maxY = py;
+        }
+      }
+      const midX = (minX + maxX) / 2;
+      const midY = (minY + maxY) / 2;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      paths = paths.map((poly) =>
+        poly.map(([px, py]) => {
+          const rx = px - midX;
+          const ry = py - midY;
+          return [midX + rx * cos - ry * sin, midY + rx * sin + ry * cos];
+        })
+      );
+    }
+
+    const brush = this.makeBrush(false);
+    if (this.state.shapeFilled) {
+      paths = generateFilledShapePaths(paths, brush.radius);
+    }
+    const layer = this.ensureActiveVectorLayer();
+    this.state.previewStrokes = paths.map((pts) => ({
+      id: -1,
+      brush,
+      flags: 0,
+      points: pts,
+      pressures: pts.map(() => 1.0),
+      layerId: layer.id,
+    }));
+    this.requestRender(false);
+  }
+
+  finishFreePolygon() {
+    if (this.state.freePolyPoints.length >= 2) {
+      const layer = this.ensureActiveVectorLayer();
+      this.pushHistory();
+      const brush = this.makeBrush(false);
+      let paths = [this.state.freePolyPoints.map((p) => [p[0], p[1]])];
+      if (this.state.shapeFilled && this.state.freePolyPoints.length >= 3) {
+        const closed = [...paths[0], [...paths[0][0]]];
+        paths = generateFilledShapePaths([closed], brush.radius);
+      }
+      const createdIds = new Set();
+      for (const pts of paths) {
+        const stroke = {
+          id: this.nextStrokeId++,
+          brush: { ...brush, color: [...brush.color] },
+          flags: 0,
+          points: pts,
+          pressures: pts.map(() => 1.0),
+          layerId: layer.id,
+        };
+        stroke._bounds = getStrokeBounds(stroke);
+        layer.strokes.push(stroke);
+        createdIds.add(stroke.id);
+      }
+      this.state.selection = { strokeIds: createdIds, imageLayerIds: new Set(), bounds: null };
+      this.recomputeSelectionBounds();
+    }
+    this.state.freePolyPoints = [];
+    this.requestRender(true);
+  }
+
+  /**
+   * Paint Bucket flood-fill: samples the rendered scene at 1x CSS resolution,
+   * flood-fills the contiguous region around (sx, sy), and emits native Milton scanline vector strokes.
+   */
+  bucketFillAt(sx, sy) {
+    const w = this.renderer.width;
+    const h = this.renderer.height;
+    const startX = Math.floor(sx);
+    const startY = Math.floor(sy);
+    if (startX < 0 || startX >= w || startY < 0 || startY >= h) return;
+
+    // Ensure scene cache is fresh (without grid if grid is on? sample clean scene)
+    const savedGrid = this.state.gridEnabled;
+    if (savedGrid) {
+      this.state.gridEnabled = false;
+      this.renderer.renderSceneToCache(this.state);
+      this.state.gridEnabled = true;
+    } else if (this.renderer.sceneDirty) {
+      this.renderer.renderSceneToCache(this.state);
+    }
+
+    // Downscale sceneCanvas to 1x CSS pixels for fast flood fill
+    const sampleCanvas = document.createElement('canvas');
+    sampleCanvas.width = w;
+    sampleCanvas.height = h;
+    const sctx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+    sctx.drawImage(this.renderer.sceneCanvas, 0, 0, w, h);
+    const imgData = sctx.getImageData(0, 0, w, h).data;
+
+    const idx0 = (startY * w + startX) * 4;
+    const tr = imgData[idx0], tg = imgData[idx0 + 1], tb = imgData[idx0 + 2];
+    const tol = 34;
+
+    const matches = (px, py) => {
+      const i = (py * w + px) * 4;
+      return (
+        Math.abs(imgData[i] - tr) <= tol &&
+        Math.abs(imgData[i + 1] - tg) <= tol &&
+        Math.abs(imgData[i + 2] - tb) <= tol
+      );
+    };
+
+    const visited = new Uint8Array(w * h);
+    const stack = [startX, startY];
+    let filledCount = 0;
+
+    // Fast horizontal scanline flood-fill
+    while (stack.length > 0) {
+      const y = stack.pop();
+      let x = stack.pop();
+      if (y < 0 || y >= h) continue;
+      let rowOff = y * w;
+      while (x >= 0 && !visited[rowOff + x] && matches(x, y)) x--;
+      x++;
+      let spanAbove = false;
+      let spanBelow = false;
+      while (x < w && !visited[rowOff + x] && matches(x, y)) {
+        visited[rowOff + x] = 1;
+        filledCount++;
+        if (y > 0) {
+          const up = !visited[(y - 1) * w + x] && matches(x, y - 1);
+          if (!spanAbove && up) { stack.push(x, y - 1); spanAbove = true; }
+          else if (spanAbove && !up) spanAbove = false;
+        }
+        if (y < h - 1) {
+          const dn = !visited[(y + 1) * w + x] && matches(x, y + 1);
+          if (!spanBelow && dn) { stack.push(x, y + 1); spanBelow = true; }
+          else if (spanBelow && !dn) spanBelow = false;
+        }
+        x++;
+      }
+    }
+
+    if (filledCount < 4) return;
+
+    // Convert filled mask into clean horizontal Milton vector strokes
+    const layer = this.ensureActiveVectorLayer();
+    this.pushHistory();
+    const stepPx = filledCount > 200000 ? 4 : filledCount > 50000 ? 3 : 2;
+    const rgb = hexToRgb01(this.state.color);
+    const a = this.state.opacity;
+    const radiusCanvas = Math.max(1, Math.round(stepPx * 0.85 * this.state.view.scale));
+    const brushTemplate = {
+      radius: radiusCanvas,
+      color: [rgb[0] * a, rgb[1] * a, rgb[2] * a, a],
+      alpha: a,
+      pressureOpacityMin: 0.0,
+      hardness: 10.0,
+    };
+
+    let strokesAdded = 0;
+    for (let y = 0; y < h; y += stepPx) {
+      const rowOff = y * w;
+      let x = 0;
+      while (x < w) {
+        while (x < w && !visited[rowOff + x]) x++;
+        if (x >= w) break;
+        const x0 = x;
+        while (x < w && visited[rowOff + x]) x++;
+        const x1 = x - 1;
+        const p0 = screenToCanvas(this.state.view, Math.max(0, x0 - 0.5), y + 0.5);
+        const p1 = screenToCanvas(this.state.view, Math.min(w, x1 + 0.5), y + 0.5);
+        const s = {
+          id: this.nextStrokeId++,
+          brush: { ...brushTemplate, color: [...brushTemplate.color] },
+          flags: 0,
+          points: [p0, p1],
+          pressures: [1.0, 1.0],
+          layerId: layer.id,
+        };
+        s._bounds = getStrokeBounds(s);
+        layer.strokes.push(s);
+        strokesAdded++;
+      }
+    }
+
+    this.pushRecentColor(this.state.color);
+    this.requestRender(true);
+    this.setStatus(`Relleno aplicado (${strokesAdded} trazos).`);
+  }
+
+  // ==================== SELECTION & TRANSFORM ====================
+
+  finalizeMarqueeSelection(marquee, additive = false) {
+    const strokeIds = additive && this.state.selection ? new Set(this.state.selection.strokeIds) : new Set();
+    const imageLayerIds = additive && this.state.selection ? new Set(this.state.selection.imageLayerIds) : new Set();
+
+    const isClick =
+      marquee.type === 'rect' &&
+      Math.hypot(marquee.x1 - marquee.x0, marquee.y1 - marquee.y0) < this.state.view.scale * 6;
+
+    const mRect =
+      marquee.type === 'rect'
+        ? {
+            minX: Math.min(marquee.x0, marquee.x1),
+            minY: Math.min(marquee.y0, marquee.y1),
+            maxX: Math.max(marquee.x0, marquee.x1),
+            maxY: Math.max(marquee.y0, marquee.y1),
+          }
+        : null;
+
+    // Restrict normal selection (S / K) strictly to the active or multi-selected layer(s)/group(s)
+    const targetIds =
+      this.state.selectedLayerIds && this.state.selectedLayerIds.size > 0
+        ? this.state.selectedLayerIds
+        : new Set([this.state.activeLayerId]);
+    const allowedLayerIds = this.getExpandedLeafLayerIds(targetIds);
+
+    for (const layer of this.state.layers) {
+      if (layer.type === 'group') continue;
+      if (!allowedLayerIds.has(layer.id)) continue;
+      if (!this.isLayerEffectivelyVisible(layer) || this.isLayerEffectivelyLocked(layer)) continue;
+
+      if (layer.type === 'image') {
+        const b = getImageLayerBounds(layer);
+        if (isClick) {
+          if (marquee.x0 >= b.minX && marquee.x0 <= b.maxX && marquee.y0 >= b.minY && marquee.y0 <= b.maxY) {
+            imageLayerIds.add(layer.id);
+          }
+        } else if (marquee.type === 'rect' && rectsIntersect(b, mRect)) {
+          imageLayerIds.add(layer.id);
+        } else if (marquee.type === 'lasso') {
+          const cx = (b.minX + b.maxX) / 2;
+          const cy = (b.minY + b.maxY) / 2;
+          if (pointInPolygon(cx, cy, marquee.points)) imageLayerIds.add(layer.id);
+        }
+      } else {
+        for (const s of layer.strokes) {
+          if (!s._bounds) s._bounds = getStrokeBounds(s);
+          if (isClick) {
+            const tol = Math.max(s.brush.radius, this.state.view.scale * 8);
+            const hit = s.points.some(([px, py]) => Math.hypot(px - marquee.x0, py - marquee.y0) <= tol);
+            if (hit) strokeIds.add(s.id);
+          } else if (marquee.type === 'rect') {
+            if (rectsIntersect(s._bounds, mRect)) {
+              const hit = s.points.some(
+                ([px, py]) => px >= mRect.minX && px <= mRect.maxX && py >= mRect.minY && py <= mRect.maxY
+              );
+              if (hit) strokeIds.add(s.id);
+            }
+          } else if (marquee.type === 'lasso') {
+            const hit = s.points.some(([px, py]) => pointInPolygon(px, py, marquee.points));
+            if (hit) strokeIds.add(s.id);
+          }
+        }
+      }
+    }
+
+    if (strokeIds.size === 0 && imageLayerIds.size === 0) {
+      this.state.selection = null;
+    } else {
+      this.state.selection = { strokeIds, imageLayerIds, bounds: null };
+      this.recomputeSelectionBounds();
+    }
+    this.updateSelectionBar();
+  }
+
+  /**
+   * Paint-style crop selection: geometrically splits vector strokes at the rectangle boundary
+   * and slices intersecting image layers so only the region inside the box is selected/moved.
+   */
+  finalizeCropSelection(marquee) {
+    const mRect = {
+      minX: Math.min(marquee.x0, marquee.x1),
+      minY: Math.min(marquee.y0, marquee.y1),
+      maxX: Math.max(marquee.x0, marquee.x1),
+      maxY: Math.max(marquee.y0, marquee.y1),
+    };
+    if (mRect.maxX - mRect.minX < this.state.view.scale * 3 || mRect.maxY - mRect.minY < this.state.view.scale * 3) {
+      this.state.selection = null;
+      this.updateSelectionBar();
+      return;
+    }
+
+    let didMutate = false;
+    const ensureHistory = () => {
+      if (!didMutate) {
+        this.pushHistory();
+        didMutate = true;
+      }
+    };
+
+    const strokeIds = new Set();
+    const imageLayerIds = new Set();
+    const newImageLayers = [];
+
+    // Crop / Snap (C) acts across ALL visible, unlocked layers
+    for (const layer of this.state.layers) {
+      if (layer.type === 'group') continue;
+      if (!this.isLayerEffectivelyVisible(layer) || this.isLayerEffectivelyLocked(layer)) continue;
+
+      if (layer.type === 'vector') {
+        const nextStrokes = [];
+        for (const s of layer.strokes || []) {
+          if (!s._bounds) s._bounds = getStrokeBounds(s);
+          if (!rectsIntersect(s._bounds, mRect)) {
+            nextStrokes.push(s);
+            continue;
+          }
+          const res = splitStrokeByRect(s, mRect, () => this.nextStrokeId++);
+          if (res.changed) ensureHistory();
+          for (const outS of res.outside) nextStrokes.push(outS);
+          for (const inS of res.inside) {
+            nextStrokes.push(inS);
+            strokeIds.add(inS.id);
+          }
+        }
+        layer.strokes = nextStrokes;
+      } else if (layer.type === 'image' && layer._img && layer._img.complete) {
+        const b = getImageLayerBounds(layer);
+        if (!rectsIntersect(b, mRect)) continue;
+        // If completely inside or rotated, select whole image; otherwise raster-slice like Paint
+        const isFullyInside = b.minX >= mRect.minX && b.maxX <= mRect.maxX && b.minY >= mRect.minY && b.maxY <= mRect.maxY;
+        if (isFullyInside || Math.abs(layer.rotation || 0) > 0.01) {
+          imageLayerIds.add(layer.id);
+        } else {
+          const ix0 = Math.max(layer.x, mRect.minX);
+          const iy0 = Math.max(layer.y, mRect.minY);
+          const ix1 = Math.min(layer.x + layer.width, mRect.maxX);
+          const iy1 = Math.min(layer.y + layer.height, mRect.maxY);
+          if (ix1 - ix0 > 1 && iy1 - iy0 > 1) {
+            ensureHistory();
+            const nw = layer._img.naturalWidth;
+            const nh = layer._img.naturalHeight;
+            const sx0 = Math.max(0, Math.floor(((ix0 - layer.x) / layer.width) * nw));
+            const sy0 = Math.max(0, Math.floor(((iy0 - layer.y) / layer.height) * nh));
+            const sx1 = Math.min(nw, Math.ceil(((ix1 - layer.x) / layer.width) * nw));
+            const sy1 = Math.min(nh, Math.ceil(((iy1 - layer.y) / layer.height) * nh));
+            const sw = Math.max(1, sx1 - sx0);
+            const sh = Math.max(1, sy1 - sy0);
+
+            // 1. Cut-out piece canvas
+            const pieceCanvas = document.createElement('canvas');
+            pieceCanvas.width = sw;
+            pieceCanvas.height = sh;
+            pieceCanvas.getContext('2d').drawImage(layer._img, sx0, sy0, sw, sh, 0, 0, sw, sh);
+            const pieceUrl = pieceCanvas.toDataURL('image/png');
+
+            // 2. Clear hole in original image
+            const remCanvas = document.createElement('canvas');
+            remCanvas.width = nw;
+            remCanvas.height = nh;
+            const rctx = remCanvas.getContext('2d');
+            rctx.drawImage(layer._img, 0, 0);
+            rctx.clearRect(sx0, sy0, sw, sh);
+            layer.dataUrl = remCanvas.toDataURL('image/png');
+            this.hydrateImageLayer(layer);
+
+            const pieceId = this.nextLayerId++;
+            const pieceLayer = {
+              id: pieceId,
+              type: 'image',
+              name: `${layer.name} (recorte)`,
+              visible: true,
+              alpha: layer.alpha,
+              locked: false,
+              parentId: layer.parentId ?? null,
+              x: ix0,
+              y: iy0,
+              width: ix1 - ix0,
+              height: iy1 - iy0,
+              rotation: 0,
+              flipX: !!layer.flipX,
+              flipY: !!layer.flipY,
+              dataUrl: pieceUrl,
+            };
+            this.hydrateImageLayer(pieceLayer);
+            newImageLayers.push(pieceLayer);
+            imageLayerIds.add(pieceId);
+          }
+        }
+      }
+    }
+
+    for (const nl of newImageLayers) {
+      this.state.layers.push(nl);
+    }
+
+    if (strokeIds.size === 0 && imageLayerIds.size === 0) {
+      this.state.selection = null;
+    } else {
+      this.state.selection = { strokeIds, imageLayerIds, bounds: null };
+      this.recomputeSelectionBounds();
+      this.setStatus('Recorte seleccionado (arrastra para mover, Ctrl+C para copiar).');
+    }
+    this.renderLayersList();
+    this.updateSelectionBar();
+  }
+
+  getSelectedObjects() {
+    const strokes = [];
+    const imageLayers = [];
+    if (!this.state.selection) return { strokes, imageLayers };
+    for (const layer of this.state.layers) {
+      if (layer.type === 'group') continue;
+      if (layer.type === 'image') {
+        if (this.state.selection.imageLayerIds.has(layer.id)) imageLayers.push(layer);
+      } else if (layer.type === 'vector') {
+        for (const s of layer.strokes || []) {
+          if (this.state.selection.strokeIds.has(s.id)) strokes.push({ stroke: s, layer });
+        }
+      }
+    }
+    return { strokes, imageLayers };
+  }
+
+  recomputeSelectionBounds() {
+    if (!this.state.selection) return;
+    const { strokes, imageLayers } = this.getSelectedObjects();
+    if (strokes.length === 0 && imageLayers.length === 0) {
+      this.state.selection = null;
+      this.updateSelectionBar();
+      return;
+    }
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const { stroke } of strokes) {
+      stroke._bounds = getStrokeBounds(stroke);
+      const b = stroke._bounds;
+      if (b.minX < minX) minX = b.minX;
+      if (b.minY < minY) minY = b.minY;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.maxY > maxY) maxY = b.maxY;
+    }
+    for (const imgL of imageLayers) {
+      const b = getImageLayerBounds(imgL);
+      if (b.minX < minX) minX = b.minX;
+      if (b.minY < minY) minY = b.minY;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.maxY > maxY) maxY = b.maxY;
+    }
+    this.state.selection.bounds = { minX, minY, maxX, maxY };
+    this.updateSelectionBar();
+  }
+
+  updateSelectionBar() {
+    const bar = document.getElementById('selection-bar');
+    if (!this.state.selection) {
+      bar.classList.add('hidden');
+      return;
+    }
+    const sc = this.state.selection.strokeIds.size;
+    const ic = this.state.selection.imageLayerIds.size;
+    const parts = [];
+    if (sc > 0) parts.push(`${sc} trazo${sc > 1 ? 's' : ''}`);
+    if (ic > 0) parts.push(`${ic} imagen${ic > 1 ? 'es' : ''}`);
+    document.getElementById('selection-info').textContent = parts.join(' + ');
+    document.getElementById('sel-to-shape').classList.toggle('hidden', sc === 0);
+    const btnDist = document.getElementById('sel-distort');
+    if (btnDist) {
+      btnDist.classList.toggle('hidden', sc === 0);
+      btnDist.classList.toggle('active', !!this.state.selection.distortQuad);
+    }
+    bar.classList.remove('hidden');
+  }
+
+  enterDistortMode() {
+    if (!this.state.selection || !this.state.selection.bounds) return;
+    if (this.state.selection.distortQuad) return;
+    const b = this.state.selection.bounds;
+    const w = Math.max(1, b.maxX - b.minX);
+    const h = Math.max(1, b.maxY - b.minY);
+    const { strokes } = this.getSelectedObjects();
+    this.state.selection.distortQuad = [
+      [b.minX, b.minY], // TL
+      [b.maxX, b.minY], // TR
+      [b.maxX, b.maxY], // BR
+      [b.minX, b.maxY], // BL
+    ];
+    this.state.selection._distortBase = strokes.map(({ stroke }) => ({
+      stroke,
+      uvs: stroke.points.map(([x, y]) => [(x - b.minX) / w, (y - b.minY) / h]),
+    }));
+    this.updateSelectionBar();
+  }
+
+  toggleDistortMode() {
+    if (!this.state.selection || !this.state.selection.bounds) return;
+    if (this.state.selection.distortQuad) {
+      delete this.state.selection.distortQuad;
+      delete this.state.selection._distortBase;
+    } else {
+      this.enterDistortMode();
+    }
+    this.updateSelectionBar();
+    this.requestRender(false);
+  }
+
+  beginDistortCorner(cornerIndex, cx, cy) {
+    this.pushHistory();
+    this.pointerMode = 'distort';
+    this.distortCtx = { cornerIndex, startX: cx, startY: cy };
+  }
+
+  applyDistortCornerMove(cx, cy) {
+    const sel = this.state.selection;
+    if (!sel || !sel.distortQuad || !sel._distortBase || !this.distortCtx) return;
+    sel.distortQuad[this.distortCtx.cornerIndex] = [cx, cy];
+    const [tl, tr, br, bl] = sel.distortQuad;
+
+    for (const item of sel._distortBase) {
+      item.stroke.points = item.uvs.map(([u, v]) => {
+        const w00 = (1 - u) * (1 - v);
+        const w10 = u * (1 - v);
+        const w11 = u * v;
+        const w01 = (1 - u) * v;
+        return [
+          w00 * tl[0] + w10 * tr[0] + w11 * br[0] + w01 * bl[0],
+          w00 * tl[1] + w10 * tr[1] + w11 * br[1] + w01 * bl[1],
+        ];
+      });
+      item.stroke._bounds = getStrokeBounds(item.stroke);
+    }
+  }
+
+  beginTransform(handleId, cx, cy) {
+    this.pushHistory();
+    this.pointerMode = 'transform';
+    const b = { ...this.state.selection.bounds };
+    const { strokes, imageLayers } = this.getSelectedObjects();
+
+    this.transformCtx = {
+      handleId,
+      startX: cx,
+      startY: cy,
+      origBounds: b,
+      origQuad: this.state.selection.distortQuad
+        ? this.state.selection.distortQuad.map((p) => [p[0], p[1]])
+        : null,
+      centerX: (b.minX + b.maxX) / 2,
+      centerY: (b.minY + b.maxY) / 2,
+      startAngle: Math.atan2(cy - (b.minY + b.maxY) / 2, cx - (b.minX + b.maxX) / 2),
+      origStrokes: strokes.map(({ stroke }) => ({
+        stroke,
+        radius: stroke.brush.radius,
+        points: stroke.points.map((p) => [p[0], p[1]]),
+      })),
+      origImages: imageLayers.map((l) => ({
+        layer: l,
+        x: l.x,
+        y: l.y,
+        width: l.width,
+        height: l.height,
+        rotation: l.rotation || 0,
+      })),
+    };
+  }
+
+  applyTransformMove(cx, cy, lockAspect = false) {
+    const t = this.transformCtx;
+    if (!t) return;
+
+    if (t.handleId === 'move') {
+      const dx = cx - t.startX;
+      const dy = cy - t.startY;
+      for (const os of t.origStrokes) {
+        os.stroke.points = os.points.map(([x, y]) => [x + dx, y + dy]);
+        os.stroke._bounds = getStrokeBounds(os.stroke);
+      }
+      for (const oi of t.origImages) {
+        oi.layer.x = oi.x + dx;
+        oi.layer.y = oi.y + dy;
+      }
+      if (this.state.selection.distortQuad && t.origQuad) {
+        this.state.selection.distortQuad = t.origQuad.map(([x, y]) => [x + dx, y + dy]);
+      }
+      this.state.selection.bounds = {
+        minX: t.origBounds.minX + dx,
+        minY: t.origBounds.minY + dy,
+        maxX: t.origBounds.maxX + dx,
+        maxY: t.origBounds.maxY + dy,
+      };
+      return;
+    }
+
+    if (t.handleId === 'rotate') {
+      const ang = Math.atan2(cy - t.centerY, cx - t.centerX) - t.startAngle;
+      const snapped = lockAspect ? Math.round(ang / (Math.PI / 12)) * (Math.PI / 12) : ang;
+      const cos = Math.cos(snapped);
+      const sin = Math.sin(snapped);
+      for (const os of t.origStrokes) {
+        os.stroke.points = os.points.map(([x, y]) => {
+          const rx = x - t.centerX;
+          const ry = y - t.centerY;
+          return [t.centerX + rx * cos - ry * sin, t.centerY + rx * sin + ry * cos];
+        });
+        os.stroke._bounds = getStrokeBounds(os.stroke);
+      }
+      for (const oi of t.origImages) {
+        const icx = oi.x + oi.width / 2 - t.centerX;
+        const icy = oi.y + oi.height / 2 - t.centerY;
+        const ncx = t.centerX + icx * cos - icy * sin;
+        const ncy = t.centerY + icx * sin + icy * cos;
+        oi.layer.x = ncx - oi.width / 2;
+        oi.layer.y = ncy - oi.height / 2;
+        oi.layer.rotation = oi.rotation + snapped;
+      }
+      this.recomputeSelectionBounds();
+      return;
+    }
+
+    // Scale handle
+    const b = t.origBounds;
+    const origW = Math.max(1, b.maxX - b.minX);
+    const origH = Math.max(1, b.maxY - b.minY);
+    let anchorX = b.minX, anchorY = b.minY;
+    let newW = origW, newH = origH;
+
+    if (t.handleId.includes('w')) { anchorX = b.maxX; newW = b.maxX - cx; }
+    else if (t.handleId.includes('e')) { anchorX = b.minX; newW = cx - b.minX; }
+    if (t.handleId.includes('n')) { anchorY = b.maxY; newH = b.maxY - cy; }
+    else if (t.handleId.includes('s')) { anchorY = b.minY; newH = cy - b.minY; }
+
+    let sx = t.handleId === 'n' || t.handleId === 's' ? 1 : newW / origW;
+    let sy = t.handleId === 'e' || t.handleId === 'w' ? 1 : newH / origH;
+    if (Math.abs(sx) < 0.05) sx = sx >= 0 ? 0.05 : -0.05;
+    if (Math.abs(sy) < 0.05) sy = sy >= 0 ? 0.05 : -0.05;
+
+    if (lockAspect && t.handleId.length === 2) {
+      const uniform = Math.max(Math.abs(sx), Math.abs(sy));
+      sx = uniform * Math.sign(sx || 1);
+      sy = uniform * Math.sign(sy || 1);
+    }
+
+    const avgScale = (Math.abs(sx) + Math.abs(sy)) / 2;
+    for (const os of t.origStrokes) {
+      os.stroke.points = os.points.map(([x, y]) => [
+        anchorX + (x - anchorX) * sx,
+        anchorY + (y - anchorY) * sy,
+      ]);
+      os.stroke.brush.radius = Math.max(1, Math.round(os.radius * avgScale));
+      os.stroke._bounds = getStrokeBounds(os.stroke);
+    }
+    for (const oi of t.origImages) {
+      const nx0 = anchorX + (oi.x - anchorX) * sx;
+      const ny0 = anchorY + (oi.y - anchorY) * sy;
+      const nw = oi.width * Math.abs(sx);
+      const nh = oi.height * Math.abs(sy);
+      oi.layer.x = sx >= 0 ? nx0 : nx0 - nw;
+      oi.layer.y = sy >= 0 ? ny0 : ny0 - nh;
+      oi.layer.width = Math.max(10, nw);
+      oi.layer.height = Math.max(10, nh);
+    }
+    this.recomputeSelectionBounds();
+  }
+
+  flipSelection(flipH, flipV) {
+    if (!this.state.selection || !this.state.selection.bounds) return;
+    this.pushHistory();
+    const b = this.state.selection.bounds;
+    const cx = (b.minX + b.maxX) / 2;
+    const cy = (b.minY + b.maxY) / 2;
+    const { strokes, imageLayers } = this.getSelectedObjects();
+
+    for (const { stroke } of strokes) {
+      stroke.points = stroke.points.map(([x, y]) => [
+        flipH ? cx * 2 - x : x,
+        flipV ? cy * 2 - y : y,
+      ]);
+      stroke._bounds = getStrokeBounds(stroke);
+    }
+    for (const imgL of imageLayers) {
+      const icx = imgL.x + imgL.width / 2;
+      const icy = imgL.y + imgL.height / 2;
+      const ncx = flipH ? cx * 2 - icx : icx;
+      const ncy = flipV ? cy * 2 - icy : icy;
+      imgL.x = ncx - imgL.width / 2;
+      imgL.y = ncy - imgL.height / 2;
+      if (flipH) imgL.flipX = !imgL.flipX;
+      if (flipV) imgL.flipY = !imgL.flipY;
+    }
+    this.recomputeSelectionBounds();
+    this.requestRender();
+  }
+
+  // ==================== COPY / CUT / PASTE / DUPLICATE / DELETE ====================
+
+  copySelection() {
+    if (!this.state.selection) return;
+    const { strokes, imageLayers } = this.getSelectedObjects();
+    const layerIdSet = new Set(strokes.map((x) => x.layer.id));
+    this.clipboard = {
+      multiLayer: layerIdSet.size > 1 || (layerIdSet.size >= 1 && imageLayers.length > 0),
+      strokes: strokes.map(({ stroke, layer }) => ({
+        origLayerId: layer.id,
+        origLayerName: layer.name,
+        origParentId: layer.parentId ?? null,
+        brush: { ...stroke.brush, color: [...stroke.brush.color] },
+        flags: stroke.flags,
+        points: stroke.points.map((p) => [p[0], p[1]]),
+        pressures: stroke.pressures ? [...stroke.pressures] : undefined,
+      })),
+      imageLayers: imageLayers.map((l) => {
+        const { _img, ...rest } = l;
+        return { ...rest };
+      }),
+    };
+    this.setStatus(
+      `Copiado: ${strokes.length} trazo(s), ${imageLayers.length} imagen(es)${
+        this.clipboard.multiLayer ? ` (${layerIdSet.size + imageLayers.length} capas)` : ''
+      }.`
+    );
+  }
+
+  cutSelection() {
+    if (!this.state.selection) return;
+    this.copySelection();
+    this.deleteSelection();
+  }
+
+  pasteClipboard(offsetSteps = 1) {
+    if (!this.clipboard) return;
+    this.pushHistory();
+    const offset = this.state.view.scale * 24 * offsetSteps;
+    const newStrokeIds = new Set();
+    const newImageIds = new Set();
+
+    if (this.clipboard.strokes.length > 0) {
+      if (this.clipboard.multiLayer) {
+        // Preserve multi-layer separation when pasting across multiple layers
+        const recreatedByOrigId = new Map();
+        for (const s of this.clipboard.strokes) {
+          let targetLayer = this.getLayerById(s.origLayerId);
+          if (!targetLayer || targetLayer.type !== 'vector' || this.isLayerEffectivelyLocked(targetLayer)) {
+            if (!recreatedByOrigId.has(s.origLayerId)) {
+              const id = this.nextLayerId++;
+              const nl = {
+                id,
+                type: 'vector',
+                name: `${s.origLayerName || 'Capa'} (copia)`,
+                visible: true,
+                flags: LayerFlags.VISIBLE,
+                alpha: 1.0,
+                locked: false,
+                parentId: this.getLayerById(s.origParentId) ? s.origParentId : null,
+                strokes: [],
+                effects: [],
+              };
+              this.state.layers.push(nl);
+              recreatedByOrigId.set(s.origLayerId, nl);
+            }
+            targetLayer = recreatedByOrigId.get(s.origLayerId);
+          }
+          const clone = {
+            id: this.nextStrokeId++,
+            brush: { ...s.brush, color: [...s.brush.color] },
+            flags: s.flags,
+            points: s.points.map(([x, y]) => [x + offset, y + offset]),
+            pressures: s.pressures ? [...s.pressures] : undefined,
+            layerId: targetLayer.id,
+          };
+          clone._bounds = getStrokeBounds(clone);
+          targetLayer.strokes.push(clone);
+          newStrokeIds.add(clone.id);
+        }
+      } else {
+        const layer = this.ensureActiveVectorLayer();
+        for (const s of this.clipboard.strokes) {
+          const clone = {
+            id: this.nextStrokeId++,
+            brush: { ...s.brush, color: [...s.brush.color] },
+            flags: s.flags,
+            points: s.points.map(([x, y]) => [x + offset, y + offset]),
+            pressures: s.pressures ? [...s.pressures] : undefined,
+            layerId: layer.id,
+          };
+          clone._bounds = getStrokeBounds(clone);
+          layer.strokes.push(clone);
+          newStrokeIds.add(clone.id);
+        }
+      }
+    }
+
+    for (const imgData of this.clipboard.imageLayers) {
+      const id = this.nextLayerId++;
+      const clone = {
+        ...imgData,
+        id,
+        name: `${imgData.name} (copia)`,
+        parentId: this.getLayerById(imgData.parentId) ? imgData.parentId : null,
+        x: imgData.x + offset,
+        y: imgData.y + offset,
+      };
+      this.hydrateImageLayer(clone);
+      this.state.layers.push(clone);
+      newImageIds.add(id);
+    }
+
+    this.state.selection = { strokeIds: newStrokeIds, imageLayerIds: newImageIds, bounds: null };
+    this.recomputeSelectionBounds();
+    this.renderLayersList();
+    this.requestRender(true);
+    this.setStatus('Pegado en el lienzo.');
+  }
+
+  duplicateSelection() {
+    if (!this.state.selection) return;
+    this.copySelection();
+    this.pasteClipboard(1);
+  }
+
+  deleteSelection() {
+    if (!this.state.selection) return;
+    this.pushHistory();
+    const { strokeIds, imageLayerIds } = this.state.selection;
+    for (const layer of this.state.layers) {
+      if (layer.type === 'vector') {
+        layer.strokes = layer.strokes.filter((s) => !strokeIds.has(s.id));
+      }
+    }
+    if (imageLayerIds.size > 0) {
+      this.state.layers = this.state.layers.filter((l) => !imageLayerIds.has(l.id));
+      if (this.state.layers.length === 0) {
+        this.addVectorLayer('Capa 1');
+      } else if (!this.state.layers.some((l) => l.id === this.state.activeLayerId)) {
+        this.state.activeLayerId = this.state.layers[this.state.layers.length - 1].id;
+      }
+    }
+    this.state.selection = null;
+    this.updateSelectionBar();
+    this.renderLayersList();
+    this.requestRender();
+    this.setStatus('Selección eliminada.');
+  }
+
+  saveSelectionAsCustomShape() {
+    if (!this.state.selection) return;
+    const { strokes } = this.getSelectedObjects();
+    if (strokes.length === 0) return;
+    const name = prompt('Nombre para la nueva forma personalizada:', 'Mi Marcador');
+    if (!name) return;
+    const shape = strokesToCustomShape(
+      strokes.map((x) => x.stroke),
+      name,
+      'custom'
+    );
+    const list = loadCustomShapes();
+    list.push(shape);
+    saveCustomShapes(list);
+    this.state.shapeCategory = 'custom';
+    this.state.shapeId = shape.id;
+    document.getElementById('shape-tabs').querySelectorAll('.tab-btn').forEach((b) =>
+      b.classList.toggle('active', b.dataset.cat === 'custom')
+    );
+    this.renderShapesGrid();
+    this.setStatus(`Forma "${shape.name}" guardada en Propias.`);
+  }
+
+  // ==================== KEYBOARD & CLIPBOARD PASTE & DRAG-DROP ====================
+
+  bindKeyboardAndPaste() {
+    window.addEventListener('keydown', (e) => {
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT') {
+        return;
+      }
+      const ctrl = e.ctrlKey || e.metaKey;
+
+      // Milton: Hold Shift + move mouse to resize brush/eraser/shape/battlegrid stroke width, anchored in place
+      if (
+        e.key === 'Shift' &&
+        !e.repeat &&
+        !this.pointerMode &&
+        (this.state.tool === 'brush' ||
+          this.state.tool === 'eraser' ||
+          this.state.tool === 'shape' ||
+          this.state.tool === 'battlegrid')
+      ) {
+        const anchor = this.state.cursorScreenPos
+          ? [...this.state.cursorScreenPos]
+          : [this.renderer.width / 2, this.renderer.height / 2];
+        this.isShiftBrushSizing = true;
+        this.state.isShiftSizing = true;
+        this.state.shiftAnchorPos = anchor;
+        this.shiftSizeOriginX = anchor[0];
+        this.shiftSizeStart = this.state.tool === 'eraser' ? this.state.eraserSize : this.state.brushSize;
+        this.canvasEl.style.cursor = 'none';
+        this.requestRender(false);
+        return;
+      }
+
+      // Milton: Hold Backquote (`) for Peek Out
+      if (e.code === 'Backquote' && !ctrl && !e.repeat && !this.peekOutSavedView) {
+        this.peekOutSavedView = {
+          scale: this.state.view.scale,
+          panCenter: [...this.state.view.panCenter],
+        };
+        this.state.view.scale = Math.min(1 << 22, this.state.view.scale * 4);
+        this.updateViewStatus();
+        this.requestRender(true);
+        return;
+      }
+
+      if (e.key === 'F1') {
+        e.preventDefault();
+        const scModal = document.getElementById('shortcuts-modal');
+        if (scModal.classList.contains('hidden')) {
+          this.renderShortcutsModal();
+          scModal.classList.remove('hidden');
+        } else {
+          scModal.classList.add('hidden');
+        }
+        return;
+      }
+
+      if (e.code === 'Tab') {
+        e.preventDefault();
+        document.getElementById('app').classList.toggle('hud-hidden');
+        return;
+      }
+      if (e.code === 'Space') {
+        this.isSpaceDown = true;
+        this.canvasEl.style.cursor = 'grab';
+        e.preventDefault();
+        return;
+      }
+
+      // Ctrl shortcuts (Milton + Milliton)
+      if (ctrl) {
+        const lk = e.key.toLowerCase();
+        if (lk === 'z') { e.preventDefault(); e.shiftKey ? this.redo() : this.undo(); return; }
+        if (lk === 'y') { e.preventDefault(); this.redo(); return; }
+        if (lk === 'c') { e.preventDefault(); this.copySelection(); return; }
+        if (lk === 'x') { e.preventDefault(); this.cutSelection(); return; }
+        if (lk === 'd') { e.preventDefault(); this.duplicateSelection(); return; }
+        if (lk === 'g') { e.preventDefault(); this.groupSelectedLayers(); return; }
+        if (lk === 's') { e.preventDefault(); this.saveMltDialog(e.shiftKey); return; }
+        if (lk === 'o') { e.preventDefault(); this.openMltDialog(); return; }
+        if (lk === 'n') {
+          e.preventDefault();
+          if (confirm('¿Crear un lienzo nuevo? Se perderán los cambios no guardados.')) {
+            this.initNewDocument(false);
+          }
+          return;
+        }
+        if (lk === 'e') { e.preventDefault(); this.openExportPngModal(); return; }
+        if (lk === '0') { e.preventDefault(); this.resetView(); return; }
+        if (e.key === '=' || e.key === '+') {
+          e.preventDefault();
+          this.zoomAtScreenPoint(this.renderer.width / 2, this.renderer.height / 2, 1 / 1.25);
+          return;
+        }
+        if (e.key === '-') {
+          e.preventDefault();
+          this.zoomAtScreenPoint(this.renderer.width / 2, this.renderer.height / 2, 1.25);
+          return;
+        }
+        if (e.shiftKey && lk === 'i') {
+          e.preventDefault();
+          document.getElementById('file-import-img').click();
+          return;
+        }
+        return;
+      }
+
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (this.state.selection) { e.preventDefault(); this.deleteSelection(); }
+        return;
+      }
+      if (e.key === 'Escape') {
+        this.state.selection = null;
+        this.state.freePolyPoints = [];
+        this.updateSelectionBar();
+        this.requestRender(true);
+        return;
+      }
+      if (e.key === 'Enter' && this.state.freePolyPoints.length > 0) {
+        this.finishFreePolygon();
+        return;
+      }
+
+      // Milton: Number keys 1-9, 0 set brush opacity (10% .. 100%)
+      if (e.key >= '0' && e.key <= '9') {
+        const pct = e.key === '0' ? 100 : parseInt(e.key, 10) * 10;
+        this.state.opacity = pct / 100;
+        this.syncQuickSliders();
+        this.setStatus(`Opacidad: ${pct}%`);
+        return;
+      }
+
+      const k = e.key.toLowerCase();
+      if (k === 'b') this.setTool('brush');
+      else if (k === 'e') this.setTool('eraser');
+      else if (k === 'i') this.setTool('eyedropper');
+      else if (k === 'l') {
+        // Milton: L = Line primitive
+        this.state.shapeId = 'line';
+        this.setTool('shape');
+        this.renderShapesGrid();
+      } else if (k === 'r') {
+        // Milton: R = Rectangle primitive
+        this.state.shapeId = 'rect';
+        this.setTool('shape');
+        this.renderShapesGrid();
+      } else if (k === 'g') this.cycleGrid();
+      else if (k === 'm') {
+        // Milton: M = Toggle top menu bar
+        document.getElementById('menubar').classList.toggle('hidden');
+      } else if (k === 's') this.setTool('select-rect');
+      else if (k === 'k') this.setTool('select-lasso');
+      else if (k === 'c') this.setTool('select-crop');
+      else if (k === 't') this.setTool('battlegrid');
+      else if (k === 'w') this.setTool('ruler');
+      else if (k === 'y') this.setTool('symmetry');
+      else if (k === 'f') this.setTool('bucket');
+      else if (k === 'u') this.setTool('shape');
+      else if (k === 'h') this.setTool('pan');
+      else if (k === '[') this.adjustActiveBrushSize(-3);
+      else if (k === ']') this.adjustActiveBrushSize(3);
+    });
+
+    window.addEventListener('keyup', (e) => {
+      if (e.key === 'Shift' && this.isShiftBrushSizing) {
+        this.isShiftBrushSizing = false;
+        this.state.isShiftSizing = false;
+        this.state.shiftAnchorPos = null;
+        this.setTool(this.state.tool);
+        this.requestRender(false);
+      }
+      if (e.code === 'Backquote' && this.peekOutSavedView) {
+        this.state.view.scale = this.peekOutSavedView.scale;
+        this.state.view.panCenter = this.peekOutSavedView.panCenter;
+        this.peekOutSavedView = null;
+        this.updateViewStatus();
+        this.requestRender(true);
+      }
+      if (e.code === 'Space') {
+        this.isSpaceDown = false;
+        this.setTool(this.state.tool);
+      }
+    });
+
+    // System clipboard paste (supports pasting screenshots/images OR internal Milliton selection!)
+    window.addEventListener('paste', async (e) => {
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+      const items = Array.from(e.clipboardData?.items || []);
+      const imgItem = items.find((it) => it.type.startsWith('image/'));
+      if (imgItem) {
+        e.preventDefault();
+        const file = imgItem.getAsFile();
+        if (file) await this.importImageFile(file);
+        return;
+      }
+      if (this.clipboard) {
+        e.preventDefault();
+        this.pasteClipboard(1);
+      }
+    });
+  }
+
+  adjustActiveBrushSize(delta) {
+    if (this.state.tool === 'eraser') {
+      this.state.eraserSize = Math.max(1, Math.min(150, this.state.eraserSize + delta));
+    } else {
+      this.state.brushSize = Math.max(1, Math.min(150, this.state.brushSize + delta));
+    }
+    this.syncQuickSliders();
+    this.requestRender(false);
+  }
+
+  bindDragDrop() {
+    const overlay = document.getElementById('drop-overlay');
+    let dragCounter = 0;
+    const isFileDrag = (e) => {
+      const types = e.dataTransfer?.types;
+      return !!types && Array.from(types).includes('Files');
+    };
+
+    window.addEventListener('dragenter', (e) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      dragCounter++;
+      overlay.classList.remove('hidden');
+    });
+    window.addEventListener('dragover', (e) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+    });
+    window.addEventListener('dragleave', (e) => {
+      if (!isFileDrag(e)) return;
+      dragCounter--;
+      if (dragCounter <= 0) {
+        dragCounter = 0;
+        overlay.classList.add('hidden');
+      }
+    });
+    window.addEventListener('drop', async (e) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      dragCounter = 0;
+      overlay.classList.add('hidden');
+      const files = Array.from(e.dataTransfer?.files || []);
+      for (const f of files) {
+        if (f.name.toLowerCase().endsWith('.mlt')) {
+          await this.loadMltFile(f);
+        } else if (f.name.toLowerCase().endsWith('.json')) {
+          await this.loadSidecarFile(f);
+        } else if (f.type.startsWith('image/')) {
+          await this.importImageFile(f);
+        }
+      }
+    });
+  }
+
+  // ==================== FILE I/O (.MLT + SIDECAR + PNG) ====================
+
+  async openMltDialog() {
+    // Native Windows Open dialog when running inside Milliton.exe (zero browser permission prompts)
+    if (this.desktopToken) {
+      try {
+        const res = await fetch('/__api/open', {
+          method: 'POST',
+          headers: { 'X-Milliton-Token': this.desktopToken },
+        });
+        if (res.status === 200) {
+          const buf = await res.arrayBuffer();
+          this.nativeFilePath = this.b64DecodeUtf8(res.headers.get('X-File-Path'));
+          const fname = this.b64DecodeUtf8(res.headers.get('X-File-Name')) || 'Sin título.mlt';
+          await this.loadMltBuffer(buf, fname, true);
+        }
+        return;
+      } catch (err) {
+        console.warn('Fallback a selector web:', err);
+      }
+    }
+
+    if (window.showOpenFilePicker) {
+      try {
+        const [handle] = await window.showOpenFilePicker({
+          types: [{ description: 'Archivo Milton (.mlt)', accept: { 'application/x-milton': ['.mlt'] } }],
+        });
+        this.fileHandle = handle;
+        const file = await handle.getFile();
+        await this.loadMltFile(file);
+        return;
+      } catch (err) {
+        if (err.name === 'AbortError') return;
+      }
+    }
+    document.getElementById('file-open-mlt').click();
+  }
+
+  async loadMltFile(file) {
+    try {
+      const buf = await file.arrayBuffer();
+      await this.loadMltBuffer(buf, file.name, true);
+    } catch (err) {
+      alert('No se pudo abrir el archivo .mlt:\n' + err.message);
+    }
+  }
+
+  async loadMltBuffer(buf, fileName, persistLast = true) {
+    const doc = parseMlt(buf);
+    this.docName = fileName;
+    document.getElementById('doc-name').textContent = this.docName;
+
+    this.state.view = {
+      ...doc.view,
+      screenSize: [this.renderer.width, this.renderer.height],
+      zoomCenter: [this.renderer.width / 2, this.renderer.height / 2],
+    };
+    document.getElementById('bg-color-input').value = rgb01ToHex(doc.view.backgroundColor);
+
+    this.state.layers = doc.layers;
+    let maxId = doc.layerGuid || 1;
+    let maxStrokeId = 1;
+    for (const l of this.state.layers) {
+      if (l.id >= maxId) maxId = l.id + 1;
+      for (const s of l.strokes || []) {
+        if (s.id >= maxStrokeId) maxStrokeId = s.id + 1;
+      }
+    }
+
+    // Restore embedded Milliton image layers & groups if present
+    if (doc.extension) {
+      this.applyExtensionData(doc.extension);
+      for (const l of this.state.layers) {
+        if (l.id >= maxId) maxId = l.id + 1;
+      }
+    }
+
+    this.nextLayerId = maxId;
+    this.nextStrokeId = maxStrokeId;
+    this.state.activeLayerId =
+      this.state.layers.find((l) => l.id === doc.view.workingLayerId)?.id || this.state.layers[0]?.id || 1;
+    this.state.selectedLayerIds = new Set([this.state.activeLayerId]);
+
+    if (doc.colorButtons && doc.colorButtons.length > 0) {
+      const loaded = doc.colorButtons
+        .filter((rgba) => rgba && (rgba[3] ?? 1) > 0.01)
+        .slice(0, 12)
+        .map((rgba) => rgb01ToHex(rgba));
+      if (loaded.length > 0) {
+        this.state.recentColors = loaded;
+        this.renderSwatches();
+      }
+    }
+
+    this.state.selection = null;
+    this.undoStack = [];
+    this.redoStack = [];
+    this.updateSelectionBar();
+    this.updateViewStatus();
+    this.renderLayersList();
+    this.requestRender(true);
+
+    if (persistLast) {
+      idbSaveLastCanvas({
+        name: fileName,
+        bytes: new Uint8Array(buf),
+        handle: this.fileHandle || null,
+        nativeFilePath: this.nativeFilePath || null,
+      });
+    }
+
+    this.setStatus(
+      `Abierto ${fileName} (Milton v${doc.version}, ${this.state.layers.length} capa(s)${
+        doc.extension ? ' + extensión Milliton' : ''
+      }).`
+    );
+  }
+
+  applyExtensionData(ext) {
+    if (!ext) return;
+    const byId = new Map(this.state.layers.map((l) => [l.id, l]));
+    if (Array.isArray(ext.groups)) {
+      for (const g of ext.groups) {
+        byId.set(g.id, { ...g, type: 'group' });
+      }
+    }
+    if (Array.isArray(ext.imageLayers)) {
+      for (const img of ext.imageLayers) {
+        const layer = { ...img, type: 'image' };
+        this.hydrateImageLayer(layer);
+        byId.set(layer.id, layer);
+      }
+    }
+    if (ext.parentMap && typeof ext.parentMap === 'object') {
+      for (const [idStr, parentId] of Object.entries(ext.parentMap)) {
+        const l = byId.get(Number(idStr));
+        if (l) l.parentId = parentId;
+      }
+    }
+    if (Array.isArray(ext.layerOrder) && ext.layerOrder.length > 0) {
+      const ordered = [];
+      for (const id of ext.layerOrder) {
+        if (byId.has(id)) {
+          ordered.push(byId.get(id));
+          byId.delete(id);
+        }
+      }
+      for (const leftover of byId.values()) ordered.push(leftover);
+      this.state.layers = ordered;
+    } else {
+      this.state.layers = Array.from(byId.values());
+    }
+  }
+
+  async loadSidecarFile(file) {
+    try {
+      const ext = JSON.parse(await file.text());
+      this.pushHistory();
+      this.applyExtensionData(ext);
+      this.renderLayersList();
+      this.requestRender();
+      this.setStatus(`Capas de imagen cargadas desde ${file.name}.`);
+    } catch (err) {
+      alert('Error cargando archivo adjunto: ' + err.message);
+    }
+  }
+
+  async saveMltDialog(forceSaveAs = false) {
+    const extData = this.settings.saveImages ? buildMillitonExtension(this.state.layers) : null;
+    const embedExt = this.settings.saveImages && this.settings.saveMode === 'embedded';
+
+    const doc = {
+      view: this.state.view,
+      layerGuid: this.nextLayerId,
+      layers: this.state.layers,
+      pickerRgb: hexToRgb01(this.state.color),
+      colorButtons: this.state.recentColors.map((hex) => [...hexToRgb01(hex), 1.0]),
+      brushes: [this.makeBrush(false), this.makeBrush(true), this.makeBrush(false)],
+      brushSizes: [this.state.brushSize, this.state.eraserSize, this.state.brushSize],
+      gridRows: 4,
+      gridColumns: 4,
+    };
+
+    const mltBytes = serializeMlt(doc, {
+      embedExtension: embedExt,
+      extensionData: extData,
+    });
+
+    let savedName = /\.mlt$/i.test(this.docName) ? this.docName : `${this.docName}.mlt`;
+
+    // Native desktop mode (Milliton.exe): silent direct save with ZERO browser permission popups!
+    if (this.desktopToken) {
+      try {
+        if (!forceSaveAs && this.nativeFilePath) {
+          const res = await fetch('/__api/save', {
+            method: 'POST',
+            headers: {
+              'X-Milliton-Token': this.desktopToken,
+              'X-File-Path': this.b64EncodeUtf8(this.nativeFilePath),
+            },
+            body: mltBytes,
+          });
+          if (res.ok) {
+            savedName = this.b64DecodeUtf8(res.headers.get('X-File-Name')) || savedName;
+            this.docName = savedName;
+            document.getElementById('doc-name').textContent = this.docName;
+            idbSaveLastCanvas({
+              name: savedName,
+              bytes: new Uint8Array(mltBytes),
+              handle: null,
+              nativeFilePath: this.nativeFilePath,
+            });
+            if (this.settings.saveImages && this.settings.saveMode === 'sidecar' && extData) {
+              const sidecarName = `${savedName}.milliton.json`;
+              this.downloadBlob(new Blob([JSON.stringify(extData, null, 2)], { type: 'application/json' }), sidecarName);
+            }
+            this.setStatus(`Guardado ${savedName} (${(mltBytes.byteLength / 1024).toFixed(1)} KB).`);
+            return;
+          }
+        }
+
+        const res = await fetch('/__api/save-as', {
+          method: 'POST',
+          headers: {
+            'X-Milliton-Token': this.desktopToken,
+            'X-Suggested-Name': this.b64EncodeUtf8(savedName),
+          },
+          body: mltBytes,
+        });
+        if (res.status === 204) return; // cancelled
+        if (res.ok) {
+          this.nativeFilePath = this.b64DecodeUtf8(res.headers.get('X-File-Path'));
+          savedName = this.b64DecodeUtf8(res.headers.get('X-File-Name')) || savedName;
+          this.docName = savedName;
+          document.getElementById('doc-name').textContent = this.docName;
+          idbSaveLastCanvas({
+            name: savedName,
+            bytes: new Uint8Array(mltBytes),
+            handle: null,
+            nativeFilePath: this.nativeFilePath,
+          });
+          if (this.settings.saveImages && this.settings.saveMode === 'sidecar' && extData) {
+            const sidecarName = `${savedName}.milliton.json`;
+            this.downloadBlob(new Blob([JSON.stringify(extData, null, 2)], { type: 'application/json' }), sidecarName);
+          }
+          this.setStatus(`Guardado ${savedName} (${(mltBytes.byteLength / 1024).toFixed(1)} KB).`);
+          return;
+        }
+      } catch (err) {
+        console.warn('Fallback a guardado web:', err);
+      }
+    }
+
+    // Direct overwrite when Ctrl+S is pressed and we already have an open/saved file handle
+    if (!forceSaveAs && this.fileHandle && this.fileHandle.createWritable) {
+      try {
+        if (this.fileHandle.queryPermission) {
+          const perm = await this.fileHandle.queryPermission({ mode: 'readwrite' });
+          if (perm !== 'granted' && this.fileHandle.requestPermission) {
+            const req = await this.fileHandle.requestPermission({ mode: 'readwrite' });
+            if (req !== 'granted') forceSaveAs = true;
+          }
+        }
+        if (!forceSaveAs) {
+          const writable = await this.fileHandle.createWritable();
+          await writable.write(mltBytes);
+          await writable.close();
+          savedName = this.fileHandle.name || savedName;
+          this.docName = savedName;
+          document.getElementById('doc-name').textContent = this.docName;
+        }
+      } catch (err) {
+        if (err.name === 'AbortError') return;
+        forceSaveAs = true;
+      }
+    }
+
+    if (forceSaveAs || !this.fileHandle || !this.fileHandle.createWritable) {
+      if (window.showSaveFilePicker) {
+        try {
+          const handle = await window.showSaveFilePicker({
+            suggestedName: savedName,
+            types: [{ description: 'Archivo Milton (.mlt)', accept: { 'application/x-milton': ['.mlt'] } }],
+          });
+          this.fileHandle = handle;
+          savedName = handle.name;
+          this.docName = savedName;
+          document.getElementById('doc-name').textContent = this.docName;
+          const writable = await handle.createWritable();
+          await writable.write(mltBytes);
+          await writable.close();
+        } catch (err) {
+          if (err.name === 'AbortError') return;
+          this.downloadBlob(new Blob([mltBytes], { type: 'application/octet-stream' }), savedName);
+        }
+      } else {
+        this.downloadBlob(new Blob([mltBytes], { type: 'application/octet-stream' }), savedName);
+      }
+    }
+
+    // Remember last saved canvas in IndexedDB for automatic reopen
+    idbSaveLastCanvas({
+      name: savedName,
+      bytes: new Uint8Array(mltBytes),
+      handle: this.fileHandle || null,
+    });
+
+    // If sidecar mode is active and there are image layers, also save the sidecar JSON
+    if (this.settings.saveImages && this.settings.saveMode === 'sidecar' && extData) {
+      const sidecarName = `${savedName}.milliton.json`;
+      this.downloadBlob(new Blob([JSON.stringify(extData, null, 2)], { type: 'application/json' }), sidecarName);
+      this.setStatus(`Guardado ${savedName} + adjunto ${sidecarName}.`);
+    } else {
+      this.setStatus(
+        `Guardado ${savedName} (${(mltBytes.byteLength / 1024).toFixed(1)} KB${
+          embedExt && extData ? ' · con imágenes embebidas' : ''
+        }).`
+      );
+    }
+  }
+
+  downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  readExportPngOptions() {
+    const width = Math.max(64, Math.min(16384, parseInt(document.getElementById('png-width').value, 10) || 2480));
+    const height = Math.max(64, Math.min(16384, parseInt(document.getElementById('png-height').value, 10) || 3508));
+    const gridType = document.getElementById('exp-grid-type').value;
+    const gridVal = Math.max(0.3, parseFloat(document.getElementById('exp-grid-size').value) || 2.54);
+    const gridUnit = document.getElementById('exp-grid-unit').value;
+    const gridColor = document.getElementById('exp-grid-color').value || '#1e293b';
+    const gridLineWidth = Math.max(0.5, parseFloat(document.getElementById('exp-grid-width').value) || 2);
+    const gridOpacity = Math.max(0.05, Math.min(1, (parseInt(document.getElementById('exp-grid-opacity').value, 10) || 55) / 100));
+    const inkSaver = document.getElementById('png-ink-saver').checked;
+    const transparentBg = document.getElementById('png-transparent').checked;
+
+    const landscape = width >= height;
+    const pageWcm = landscape ? 29.7 : 21.0;
+    const pageHcm = landscape ? 21.0 : 29.7;
+    const cellPx = gridUnit === 'cm' ? (gridVal / pageWcm) * width : gridVal;
+
+    return {
+      width, height, gridType, gridVal, gridUnit, cellPx,
+      gridColor, gridLineWidth, gridOpacity, inkSaver, transparentBg,
+      pageWcm, pageHcm,
+    };
+  }
+
+  openExportPngModal() {
+    const modal = document.getElementById('export-png-modal');
+    modal.classList.remove('hidden');
+    document.getElementById('exp-grid-opts').classList.toggle(
+      'disabled',
+      document.getElementById('exp-grid-type').value === 'none'
+    );
+    this.updateA4ExportPreview();
+  }
+
+  renderExportToCanvas(width, height, opts) {
+    const outCanvas = document.createElement('canvas');
+    const expRenderer = new CanvasRenderer(outCanvas);
+    expRenderer.dpr = 1;
+    expRenderer.width = width;
+    expRenderer.height = height;
+    outCanvas.width = width;
+    outCanvas.height = height;
+    expRenderer.sceneCanvas.width = width;
+    expRenderer.sceneCanvas.height = height;
+    expRenderer.sceneCtx = expRenderer.sceneCanvas.getContext('2d', { alpha: true });
+    expRenderer.layerCanvas.width = width;
+    expRenderer.layerCanvas.height = height;
+    expRenderer.strokeCanvas.width = width;
+    expRenderer.strokeCanvas.height = height;
+
+    const scaleFactor = Math.min(width / this.renderer.width, height / this.renderer.height);
+    const exportView = {
+      ...this.state.view,
+      screenSize: [width, height],
+      zoomCenter: [width / 2, height / 2],
+      scale: this.state.view.scale / scaleFactor,
+    };
+
+    const exportState = {
+      ...this.state,
+      view: exportView,
+      gridEnabled: false,
+      selection: null,
+      workingStroke: null,
+      previewStrokes: [],
+      freePolyPoints: [],
+      marquee: null,
+      cursorScreenPos: null,
+    };
+
+    expRenderer.renderSceneToCache(exportState, opts.transparentBg && !opts.inkSaver);
+
+    if (opts.inkSaver) {
+      applyInkSaverFilter(expRenderer.sceneCtx, width, height);
+    }
+
+    if (opts.gridType && opts.gridType !== 'none') {
+      const ratio = width / opts.width;
+      drawExportBattleGrid(expRenderer.sceneCtx, width, height, {
+        type: opts.gridType,
+        cellPx: opts.cellPx * ratio,
+        color: opts.inkSaver ? '#222222' : opts.gridColor,
+        lineWidth: Math.max(0.7, opts.gridLineWidth * ratio),
+        opacity: opts.gridOpacity,
+      });
+    }
+
+    return expRenderer.sceneCanvas;
+  }
+
+  updateA4ExportPreview() {
+    const opts = this.readExportPngOptions();
+    const previewCanvas = document.getElementById('a4-preview-canvas');
+    if (!previewCanvas) return;
+
+    const landscape = opts.width >= opts.height;
+    const a4W = landscape ? 250 : 228;
+    const a4H = landscape ? Math.round(250 * (21.0 / 29.7)) : Math.round(228 * (29.7 / 21.0));
+    previewCanvas.width = a4W;
+    previewCanvas.height = a4H;
+
+    const pctx = previewCanvas.getContext('2d');
+    pctx.fillStyle = '#ffffff';
+    pctx.fillRect(0, 0, a4W, a4H);
+
+    // Fit exported image aspect ratio inside A4 sheet
+    const imgAspect = opts.width / opts.height;
+    const a4Aspect = a4W / a4H;
+    let drawW = a4W, drawH = a4H, ox = 0, oy = 0;
+    if (imgAspect > a4Aspect) {
+      drawH = Math.round(a4W / imgAspect);
+      oy = Math.round((a4H - drawH) / 2);
+    } else {
+      drawW = Math.round(a4H * imgAspect);
+      ox = Math.round((a4W - drawW) / 2);
+    }
+
+    const rendered = this.renderExportToCanvas(Math.max(32, drawW), Math.max(32, drawH), opts);
+    pctx.drawImage(rendered, ox, oy);
+
+    // Subtle A4 printable margin frame (5 mm)
+    const m = Math.round((0.5 / opts.pageWcm) * a4W);
+    pctx.strokeStyle = 'rgba(200, 80, 80, 0.35)';
+    pctx.setLineDash([3, 3]);
+    pctx.strokeRect(m + 0.5, m + 0.5, a4W - m * 2 - 1, a4H - m * 2 - 1);
+    pctx.setLineDash([]);
+
+    const meta = document.getElementById('a4-preview-meta');
+    if (meta) {
+      const cellsX = opts.cellPx > 0 ? (opts.width / opts.cellPx).toFixed(1) : '-';
+      const cellsY = opts.cellPx > 0 ? (opts.height / opts.cellPx).toFixed(1) : '-';
+      const cellCm = ((opts.cellPx / opts.width) * opts.pageWcm).toFixed(2);
+      meta.textContent =
+        opts.gridType !== 'none'
+          ? `A4 (${opts.pageWcm}×${opts.pageHcm} cm) · ${cellCm} cm (~${cellsX}×${cellsY})`
+          : `A4 (${opts.pageWcm}×${opts.pageHcm} cm) · ${opts.width}×${opts.height} px`;
+    }
+  }
+
+  exportPng(opts = null) {
+    const o = opts || this.readExportPngOptions();
+    const canvas = this.renderExportToCanvas(o.width, o.height, o);
+    canvas.toBlob((blob) => {
+      if (blob) {
+        const pngName = this.docName.replace(/\.mlt$/i, '') + '.png';
+        this.downloadBlob(blob, pngName);
+        this.setStatus(`Exportado ${pngName} (${o.width}x${o.height} px).`);
+      }
+    }, 'image/png');
+  }
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+  window.milliton = new MillitonApp();
+});
